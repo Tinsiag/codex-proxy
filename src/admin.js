@@ -28,11 +28,13 @@ function integer(n) {
   if (!Number.isSafeInteger(n) || n < 0) fail(400, "需要非负整数");
   return n;
 }
-export function initAdmin(password) {
-  if (typeof password !== "string" || password.length < 12)
-    fail(400, "管理密码至少 12 位");
+export function initAdmin(password, firstRun = false) {
+  if (typeof password !== "string" || password.length < 12 || password.length > 1024)
+    fail(400, "管理密码须为 12–1024 个字符");
   const salt = randomBytes(16).toString("hex");
   transaction(() => {
+    if (firstRun && setting("admin"))
+      fail(409, "管理员已初始化，请登录", "admin_already_initialized");
     set("admin", salt + "." + scryptSync(password, salt, 64).toString("hex"));
     run("DELETE FROM sessions");
   });
@@ -81,23 +83,7 @@ export function management(client, handleInference, browserSignIn, dispatch) {
       return res.sendStatus(403);
     next();
   });
-  api.post("/login", (req, res) => {
-    const ip = req.socket.remoteAddress,
-      now = Date.now(),
-      recent = (attempts.get(ip) || []).filter((t) => now - t < 600000);
-    if (recent.length >= 10) fail(429, "登录尝试过多，请稍后再试");
-    const [salt, digest] = (setting("admin") || "").split(".");
-    const pwd = req.body.password;
-    if (
-      !digest ||
-      typeof pwd !== "string" ||
-      pwd.length > 1024 ||
-      !timingSafeEqual(scryptSync(pwd, salt, 64), Buffer.from(digest, "hex"))
-    ) {
-      attempts.set(ip, [...recent, now]);
-      fail(401, "登录失败，请检查密码或先初始化管理员");
-    }
-    attempts.delete(ip);
+  function startSession(res, now = Date.now()) {
     const token = randomBytes(32).toString("hex");
     run("INSERT INTO sessions VALUES(?,?)", hash(token), now + 12 * 3600000);
     res.cookie("console_sid", token, {
@@ -108,6 +94,32 @@ export function management(client, handleInference, browserSignIn, dispatch) {
       maxAge: 12 * 3600000,
     });
     res.json({ ok: true });
+  }
+  api.get("/setup", (req, res) =>
+    res.json({ required: !setting("admin") }),
+  );
+  api.post("/setup", (req, res) => {
+    initAdmin(req.body?.password, true);
+    startSession(res);
+  });
+  api.post("/login", (req, res) => {
+    const ip = req.socket.remoteAddress,
+      now = Date.now(),
+      recent = (attempts.get(ip) || []).filter((t) => now - t < 600000);
+    if (recent.length >= 10) fail(429, "登录尝试过多，请稍后再试");
+    const [salt, digest] = (setting("admin") || "").split(".");
+    const pwd = req.body?.password;
+    if (
+      !digest ||
+      typeof pwd !== "string" ||
+      pwd.length > 1024 ||
+      !timingSafeEqual(scryptSync(pwd, salt, 64), Buffer.from(digest, "hex"))
+    ) {
+      attempts.set(ip, [...recent, now]);
+      fail(401, "登录失败，请检查密码或先初始化管理员");
+    }
+    attempts.delete(ip);
+    startSession(res, now);
   });
   api.use((req, res, next) => {
     const token = req.headers.cookie?.match(

@@ -9,18 +9,13 @@
 ```bash
 cd /opt/codex-proxy
 docker compose build
-docker compose run --rm -T proxy node dist/auth.js init-secret
-read -rsp '设置管理密码（至少 12 位）: ' proxy_password
-echo
-printf '%s' "$proxy_password" | docker compose run --rm -T proxy node dist/server.js init-admin
-unset proxy_password
 docker compose up -d
 docker compose ps
 ```
 
-`init-secret` 只在首次部署运行，重复运行会保护已有加密密钥。重置管理密码时重新运行 `init-admin`，会让所有后台登录会话失效。宿主机默认监听 `127.0.0.1:8080`。若端口已占用，可在项目目录的 `.env` 写入 `PROXY_PORT=18080`，并将下方 SSH 隧道右侧的服务器端口调整为 18080。
+首次启动时服务会自动生成加密密钥。打开管理后台，设置并确认至少 12 个字符的管理员密码，提交后会自动登录。首次初始化期间请保持端口仅绑定到回环地址，通过下文的 SSH 隧道访问。管理员密码设置完成后，后续访问会显示登录页。需要重置密码时，可将新密码通过标准输入传给 `docker compose run --rm -T proxy node dist/server.js init-admin`，这会使已有后台会话失效。宿主机默认监听 `127.0.0.1:8080`。若端口已占用，可在项目目录的 `.env` 写入 `PROXY_PORT=18080`，并将下方 SSH 隧道右侧的服务器端口调整为 18080。
 
-已有相同 CPU 架构的镜像时，可以在构建机运行 `docker save -o personal-responses-console.tar personal-responses-console:local`，在服务器运行 `docker load -i personal-responses-console.tar`。将 compose.yaml 放入上述目录后，从初始化加密密钥开始运行；启动时使用 `docker compose up -d --no-build`。不同架构建议直接在目标机器构建。
+已有相同 CPU 架构的镜像时，可以在构建机运行 `docker save -o personal-responses-console.tar personal-responses-console:local`，在服务器运行 `docker load -i personal-responses-console.tar`。将 compose.yaml 放入上述目录后，启动时使用 `docker compose up -d --no-build`。不同架构建议直接在目标机器构建。
 
 ## 2. 在后台授权 ChatGPT
 
@@ -32,7 +27,7 @@ ssh -N -L 18080:127.0.0.1:8080 your-user@your-server
 
 隧道左侧的端口是浏览器看到的 OAuth 回调端口。使用上例的端口映射时，在服务器项目的 `.env` 中设置 `OAUTH_CALLBACK_PORT=18080`，然后运行 `docker compose up -d`。如果浏览器端口与宿主机的 `PROXY_PORT` 相同，可以省略此设置。
 
-保持隧道窗口打开，访问 [管理后台](http://127.0.0.1:18080/admin)。登录后进入 **渠道 → Continue with ChatGPT**，在新标签页中选择账号和工作区，允许使用套餐额度。返回「渠道」查看连接状态和已授权的账号，点击「读取可用模型」确认授权。凭据由容器加密保存和续期。「管理 ChatGPT 用量」会打开 ChatGPT 官方设置。
+保持隧道窗口打开，访问 [管理后台](http://127.0.0.1:18080/admin)。首次访问时先设置管理员密码。登录后进入 **渠道 → Continue with ChatGPT**，在新标签页中选择账号和工作区，允许使用套餐额度。返回「渠道」查看连接状态和已授权的账号，点击「读取可用模型」确认授权。凭据由容器加密保存和续期。「管理 ChatGPT 用量」会打开 ChatGPT 官方设置。
 
 在「用户与密钥」创建用户标签和密钥，并复制仅显示一次的密钥。已有部署升级时保留原来的 Docker 数据卷；已保存的授权与请求数据可继续读取。
 

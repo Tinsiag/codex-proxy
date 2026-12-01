@@ -69,7 +69,9 @@ async function api(path, method = "GET", body) {
   if (!r.ok) {
     if (r.status === 401 && path !== "login")
       window.dispatchEvent(new Event("login-required"));
-    throw Error(data.error?.message || "请求失败");
+    throw Object.assign(Error(data.error?.message || "请求失败"), {
+      code: data.error?.code,
+    });
   }
   return data;
 }
@@ -883,6 +885,7 @@ function Workspace({ page, act }) {
 function App() {
   const [logged, L] = useState(false),
     [ready, Y] = useState(false),
+    [setup, setSetup] = useState(null),
     [page, P] = useState(0),
     [err, X] = useState("");
   async function act(fn) {
@@ -896,9 +899,12 @@ function App() {
   useEffect(() => {
     const expired = () => L(false);
     window.addEventListener("login-required", expired);
-    api("users")
-      .then(() => L(true))
-      .catch(() => {})
+    api("setup")
+      .then(({ required }) => {
+        setSetup(required);
+        if (!required) return api("users").then(() => L(true)).catch(() => {});
+      })
+      .catch((error) => X(error.message))
       .finally(() => Y(true));
     return () => window.removeEventListener("login-required", expired);
   }, []);
@@ -916,25 +922,54 @@ function App() {
               <small>管理控制台</small>
             </div>
           </div>
-          <h1>欢迎回来</h1>
-          <p className="login-desc">请输入管理密码以继续。</p>
+          <h1>{setup ? "首次初始化" : "管理控制台"}</h1>
+          {setup !== null && (
+            <p className="login-desc">
+              {setup ? "请设置管理员密码，至少 12 个字符。" : "请输入管理密码以继续。"}
+            </p>
+          )}
           {err && <p className="alert">{err}</p>}
-          <Form
-            act={act}
-            label="登录"
-            submit={async (f) => {
-              await api("login", "POST", f);
-              L(true);
-            }}
-          >
-            <Field
-              title="管理密码"
-              type="password"
-              name="password"
-              required
-              autoComplete="current-password"
-            />
-          </Form>
+          {setup === null ? (
+            <button onClick={() => window.location.reload()}>重新加载</button>
+          ) : (
+            <Form
+              key={String(setup)}
+              act={act}
+              label={setup ? "初始化并登录" : "登录"}
+              submit={async (f) => {
+                if (setup && f.password !== f.confirmPassword)
+                  throw Error("两次输入的密码不一致");
+                try {
+                  await api(setup ? "setup" : "login", "POST", { password: f.password });
+                } catch (error) {
+                  if (error.code === "admin_already_initialized") setSetup(false);
+                  throw error;
+                }
+                setSetup(false);
+                L(true);
+              }}
+            >
+              <Field
+                title="管理密码"
+                type="password"
+                name="password"
+                required
+                minLength={setup ? 12 : undefined}
+                maxLength={1024}
+                autoComplete={setup ? "new-password" : "current-password"}
+              />
+              {setup && (
+                <Field
+                  title="确认管理员密码"
+                  type="password"
+                  name="confirmPassword"
+                  required
+                  maxLength={1024}
+                  autoComplete="new-password"
+                />
+              )}
+            </Form>
+          )}
         </div>
       </div>
     );

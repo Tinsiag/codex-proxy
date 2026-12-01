@@ -4,6 +4,7 @@ import {
   writeFileSync,
   mkdirSync,
   mkdtempSync,
+  linkSync,
   rmSync,
 } from "node:fs";
 import { resolve, join } from "node:path";
@@ -14,6 +15,34 @@ import { ConnectionStore } from "./kit/storage.js";
 
 export const dataDir = resolve(process.env.DATA_DIR || "data");
 export const keyPath = resolve(process.env.SECRET_FILE || "secrets/master.key");
+export function ensureMasterKey() {
+  try {
+    readFileSync(keyPath);
+    return;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  try {
+    readFileSync(join(dataDir, "oauth", "chatgpt-auth.json"));
+    throw Error("已有授权数据，请恢复原加密密钥");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  const directory = resolve(keyPath, "..");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = mkdtempSync(join(directory, ".master-key-"));
+  try {
+    const file = join(temporary, "key");
+    writeFileSync(file, randomBytes(32), { mode: 0o600 });
+    linkSync(file, keyPath);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
 export function vault(dir, key, options = {}) {
   if (key.length !== 32) throw Error("加密密钥必须为 32 字节");
   const encryption = {

@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
-import { createBrowserSignIn, serverVault } from "./auth.js";
+import { createBrowserSignIn, ensureMasterKey, serverVault } from "./auth.js";
 import {
   one,
   run,
@@ -386,6 +386,7 @@ export function createApp(
     "/admin/api",
     management(client, inference, browserSignIn, queue.dispatch),
   );
+  app.get("/", (req, res) => res.redirect("/admin"));
   app.use(express.static(resolve("public")));
   app.get(["/admin", "/admin/"], (req, res) =>
     res.sendFile(resolve("public/index.html")),
@@ -411,6 +412,7 @@ async function main() {
     return;
   }
   const browserSignIn = createBrowserSignIn();
+  ensureMasterKey();
   const { store, client } = serverVault(browserSignIn.options);
   await store.withLock(() => store.getHostId());
   run(
