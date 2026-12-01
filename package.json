@@ -1,0 +1,25 @@
+{
+  "name": "personal-responses-console",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc && esbuild ui/app.jsx --bundle --minify --outfile=public/app.js",
+    "start": "node dist/server.js",
+    "login": "node dist/auth.js login",
+    "test": "node --test test/*.mjs"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "jose": "^6.1.0",
+    "openai": "^6.0.0",
+    "proper-lockfile": "^4.1.2"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "esbuild": "^0.25.0",
+    "@types/node": "^24",
+    "@types/proper-lockfile": "^4.1.4"
+  }
+}

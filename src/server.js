@@ -1,0 +1,434 @@
+import express from "express";
+import OpenAI from "openai";
+import { apiError } from "./kit/errors.js";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
+import { createBrowserSignIn, serverVault } from "./auth.js";
+import {
+  one,
+  run,
+  setting,
+  transaction,
+  finish,
+  cleanup,
+  channelConcurrency,
+} from "./db.js";
+import { hash, fail, initAdmin, management } from "./admin.js";
+
+const requestFields = new Set([
+  "model",
+  "input",
+  "instructions",
+  "reasoning",
+  "stream",
+  "store",
+]);
+const maxQueued = 32;
+
+function prepare(b) {
+  if (!b || Array.isArray(b) || typeof b !== "object")
+    fail(400, "需要 JSON 对象");
+  for (const key of Object.keys(b))
+    if (!requestFields.has(key)) fail(400, "不支持参数 " + key);
+  if (typeof b.model !== "string" || !b.model.trim() || b.model.length > 200)
+    fail(400, "model 无效");
+  if (b.store !== undefined && b.store !== false)
+    fail(400, "store 只支持 false");
+  if (b.stream !== undefined && typeof b.stream !== "boolean")
+    fail(400, "stream 须为布尔值");
+  if (b.instructions !== undefined && typeof b.instructions !== "string")
+    fail(400, "instructions 须为文本");
+  if (
+    b.reasoning != null &&
+    (typeof b.reasoning !== "object" || Array.isArray(b.reasoning))
+  )
+    fail(400, "reasoning 须为对象");
+  const input =
+    typeof b.input === "string"
+      ? [{ role: "user", content: b.input }]
+      : b.input;
+  if (!Array.isArray(input) || !input.length)
+    fail(400, "input 须为文本或消息数组");
+  for (const m of input) {
+    if (
+      !m ||
+      !["user", "developer", "assistant"].includes(m.role) ||
+      (m.type && m.type !== "message")
+    )
+      fail(400, "input 包含无效消息角色或类型");
+    if (
+      typeof m.content !== "string" &&
+      !(
+        Array.isArray(m.content) &&
+        m.content.every(
+          (p) =>
+            p &&
+            ["input_text", "output_text", "input_image", "input_file"].includes(
+              p.type,
+            ),
+        )
+      )
+    )
+      fail(400, "input 消息内容无效");
+  }
+  return { ...b, input, stream: true, store: false };
+}
+function bodyJSON(b) {
+  return JSON.stringify(b, (k, v) =>
+    /^(authorization|api[_-]?key|access_token|refresh_token|id_token)$/i.test(k)
+      ? "[已隐藏]"
+      : k === "file_data" || (typeof v === "string" && v.startsWith("data:"))
+        ? "[已省略内嵌数据]"
+        : v,
+  );
+}
+async function upstream(client, body, signal, onEvent) {
+  return client.withSession(async (token, authSignal) => {
+    const sdk = new OpenAI({
+      apiKey: token,
+      baseURL: "https://api.openai.com/v1",
+      organization: null,
+      project: null,
+      maxRetries: 0,
+      logLevel: "off",
+      defaultHeaders: {
+        authorization: "Bearer " + token,
+        "openai-project": null,
+        "openai-organization": null,
+      },
+      fetchOptions: { redirect: "error" },
+    });
+    try {
+      const events = await sdk.responses.create(body, { signal: authSignal });
+      for await (const event of events) if (await onEvent(event)) break;
+    } catch (e) {
+      if (e instanceof OpenAI.APIError)
+        throw apiError(e.error || { code: e.code }, e.status, e.requestID);
+      throw e;
+    }
+  }, signal);
+}
+function reason(e) {
+  return (
+    String(e?.code || "upstream_error")
+      .replace(/[^a-zA-Z0-9_-]/g, "")
+      .slice(0, 100) || "upstream_error"
+  );
+}
+
+function checkKey(key) {
+  if (!key?.enabled || (key.expires !== null && key.expires <= Date.now()))
+    fail(403, "密钥已停用或到期", "key_inactive");
+  if (key.quota !== null && key.used >= key.quota)
+    fail(429, "累计额度已用完", "quota_exhausted");
+}
+
+function createInferenceQueue() {
+  const waiting = [];
+  const activeByKey = new Map();
+  let active = 0;
+
+  function dispatch() {
+    if (!waiting.length) return;
+    const limit = channelConcurrency();
+    for (let index = 0; index < waiting.length; ) {
+      const waiter = waiting[index];
+      const keyId = waiter.keyId;
+      const keyActive = activeByKey.get(keyId) || 0;
+      try {
+        waiter.signal.throwIfAborted();
+        if (keyId != null) {
+          const current = one(
+            "SELECT enabled,expires,quota,used FROM keys WHERE id=?",
+            keyId,
+          );
+          checkKey(current);
+          // Keep quota accounting sequential for each limited key.
+          if (current.quota !== null && keyActive > 0) {
+            index++;
+            continue;
+          }
+        }
+        if (active >= limit) return;
+      } catch (error) {
+        waiting.splice(index, 1);
+        waiter.reject(error);
+        continue;
+      }
+      waiting.splice(index, 1);
+      active++;
+      activeByKey.set(keyId, keyActive + 1);
+      waiter.resolve(() => {
+        active--;
+        const remaining = activeByKey.get(keyId) - 1;
+        if (remaining) activeByKey.set(keyId, remaining);
+        else activeByKey.delete(keyId);
+        dispatch();
+      });
+    }
+  }
+
+  function enter(keyId, signal) {
+    if (waiting.length >= maxQueued)
+      fail(429, "渠道请求队列已满，请稍后重试", "channel_queue_full");
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        keyId,
+        signal,
+        resolve(release) {
+          signal.removeEventListener("abort", cancel);
+          resolve(release);
+        },
+        reject(error) {
+          signal.removeEventListener("abort", cancel);
+          reject(error);
+        },
+      };
+      function cancel() {
+        const index = waiting.indexOf(waiter);
+        if (index !== -1) waiting.splice(index, 1);
+        waiter.reject(signal.reason);
+        dispatch();
+      }
+      waiting.push(waiter);
+      signal.addEventListener("abort", cancel, { once: true });
+      dispatch();
+    });
+  }
+  return { enter, dispatch };
+}
+
+export function createApp(
+  client,
+  send = upstream,
+  browserSignIn = createBrowserSignIn(),
+) {
+  const app = express();
+  const queue = createInferenceQueue();
+  app.disable("x-powered-by");
+  app.get("/auth/callback", browserSignIn.callback);
+  app.use(express.json({ limit: "8mb" }));
+  app.use((req, res, next) => {
+    res.set({
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy":
+        "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    });
+    next();
+  });
+  app.get("/healthz", (req, res) => res.json({ ok: true }));
+  function authorize(req, res, next) {
+    const token = req.headers.authorization?.match(/^Bearer (\S+)$/i)?.[1];
+    const key =
+      token &&
+      one(
+        "SELECT k.*,u.name username FROM keys k JOIN users u ON u.id=k.user_id WHERE digest=?",
+        hash(token),
+      );
+    if (!key) fail(401, "代理密钥无效", "invalid_api_key");
+    req.key = key;
+    next();
+  }
+  app.get("/v1/models", authorize, async (req, res) => {
+    checkKey(req.key);
+    res.json({
+      object: "list",
+      data: (await client.listModels()).map((m) => ({
+        id: m.slug,
+        object: "model",
+        created: 0,
+        owned_by: "openai",
+      })),
+    });
+  });
+  async function inference(req, res) {
+    const id = randomUUID(),
+      ts = Date.now(),
+      k = req.key,
+      b = req.body || {},
+      abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(180000)]);
+    res.set("x-request-id", id);
+    res.on("close", () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    transaction(() => {
+      run(
+        "INSERT INTO logs(id,ts,channel,username,key_id,keyname,model,stream,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        id,
+        ts,
+        setting("channel"),
+        k?.username || "管理员",
+        k?.id || null,
+        k?.name || "渠道测试",
+        String(b.model || "").slice(0, 200),
+        Number(b.stream === true),
+        "running",
+      );
+      run("INSERT INTO bodies(id,request) VALUES(?,?)", id, bodyJSON(b));
+    });
+    let release;
+    let started = false,
+      done = false,
+      outcome = { status: "failed", partial: "" };
+    async function write(event) {
+      if (!res.headersSent) {
+        res.set({
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders();
+      }
+      if (
+        !res.write(
+          "event: " + event.type + "\ndata: " + JSON.stringify(event) + "\n\n",
+        )
+      )
+        await once(res, "drain", { signal });
+    }
+    try {
+      if (k) checkKey(k);
+      const body = prepare(b);
+      release = await queue.enter(k?.id, signal);
+      signal.throwIfAborted();
+      if (k) {
+        run("UPDATE keys SET last_use=? WHERE id=?", Date.now(), k.id);
+      }
+      started = true;
+      await send(client, body, signal, async (event) => {
+        if (done) return true;
+        if (event.type === "response.output_text.delta") {
+          outcome.first ??= Date.now() - ts;
+          outcome.partial += event.delta;
+        }
+        const terminal = [
+          "response.completed",
+          "response.failed",
+          "response.incomplete",
+          "error",
+        ].includes(event.type);
+        if (terminal) {
+          done = true;
+          outcome.response = event.response;
+          outcome.status =
+            event.type === "response.completed"
+              ? "completed"
+              : event.type === "response.incomplete"
+                ? "incomplete"
+                : "failed";
+          outcome.error =
+            event.response?.error?.code ||
+            event.error?.code ||
+            event.code ||
+            event.response?.incomplete_details?.reason;
+          finish(id, outcome);
+        }
+        if (b.stream) await write(event);
+        return terminal;
+      });
+      if (!done) fail(502, "上游流未返回终止事件", "stream_interrupted");
+      if (b.stream) res.end();
+      else if (outcome.status === "failed")
+        fail(
+          /limit|quota/.test(outcome.error || "") ? 429 : 502,
+          "上游请求失败",
+          outcome.error || "upstream_error",
+        );
+      else res.json(outcome.response);
+    } catch (e) {
+      const code = reason(e);
+      if (!done) {
+        outcome.status = abort.signal.aborted
+          ? "disconnected"
+          : !started
+            ? "rejected"
+            : code === "stream_interrupted"
+              ? "interrupted"
+              : "failed";
+        outcome.error = started ? code : e.message;
+        finish(id, outcome);
+      }
+      if (!res.destroyed) {
+        if (code === "channel_queue_full") res.set("Retry-After", "2");
+        const status = !started
+          ? e.name === "TimeoutError"
+            ? 504
+            : e.status || 400
+          : /quota|limit/.test(code)
+            ? 429
+            : e.status >= 400 && e.status < 600
+              ? e.status
+              : 502;
+        const error = {
+          type: code,
+          code,
+          message: started ? "上游调用失败 (" + code + ")" : e.message,
+        };
+        if (res.headersSent)
+          res.end(
+            "event: error\ndata: " +
+              JSON.stringify({ ...error, type: "error" }) +
+              "\n\n",
+          );
+        else res.status(status).json({ error });
+      }
+    } finally {
+      release?.();
+    }
+  }
+  app.post("/v1/responses", authorize, inference);
+  app.use(
+    "/admin/api",
+    management(client, inference, browserSignIn, queue.dispatch),
+  );
+  app.use(express.static(resolve("public")));
+  app.get(["/admin", "/admin/"], (req, res) =>
+    res.sendFile(resolve("public/index.html")),
+  );
+  app.use((e, req, res, next) => {
+    const code = reason(e);
+    const status = e.status >= 400 && e.status < 600 ? e.status : 500;
+    res.status(status).json({
+      error: {
+        message:
+          status < 500 && !e.body ? e.message : "操作失败 (" + code + ")",
+        code,
+      },
+    });
+  });
+  return app;
+}
+async function main() {
+  if (process.argv[2] === "init-admin") {
+    const pwd = readFileSync(0, "utf8").trim();
+    initAdmin(pwd);
+    console.log("管理密码已设置");
+    return;
+  }
+  const browserSignIn = createBrowserSignIn();
+  const { store, client } = serverVault(browserSignIn.options);
+  await store.withLock(() => store.getHostId());
+  run(
+    "UPDATE logs SET status='interrupted',error='server_restarted' WHERE status='running'",
+  );
+  cleanup();
+  setInterval(cleanup, 3600000).unref();
+  createApp(client, upstream, browserSignIn).listen(
+    Number(process.env.PORT || 8080),
+    process.env.BIND || "127.0.0.1",
+    () => console.log("Responses Console ready"),
+  );
+}
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+)
+  main().catch((e) => {
+    console.error(e.message);
+    process.exitCode = 1;
+  });

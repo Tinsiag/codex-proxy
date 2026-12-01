@@ -1,0 +1,23 @@
+name: Build Docker image
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker compose build proxy
+      - name: Export image
+        run: docker save -o "$RUNNER_TEMP/personal-responses-console.tar" personal-responses-console:local
+      - name: Upload image
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/personal-responses-console.tar
+          archive: false
+          if-no-files-found: error

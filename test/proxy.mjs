@@ -1,0 +1,268 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import OpenAI from "openai";
+const exec = promisify(execFile);
+test("Responses transport, management, quota and retention with a legacy log schema", async (t) => {
+  process.env.DATA_DIR = mkdtempSync(join(tmpdir(), "responses-test-"));
+  const { initAdmin } = await import("../dist/admin.js");
+  const { db, all, one, run, cleanup, finish } = await import("../dist/db.js");
+  const { createApp } = await import("../dist/server.js");
+  db.exec(
+    "ALTER TABLE logs ADD COLUMN cost REAL; ALTER TABLE logs ADD COLUMN price TEXT;",
+  );
+  const client = {
+    listModels: async () => [{ slug: "test-model" }],
+    getSession: async () => ({ status: "disconnected", sharing: false }),
+    withSession: (fn, signal) => fn("test-oauth-secret", signal),
+  };
+  const native = globalThis.fetch;
+  let calls = 0;
+  let finishHeld;
+  globalThis.fetch = async (url, opts) => {
+    if (!String(url).startsWith("https://api.openai.com/v1/responses"))
+      return native(url, opts);
+    calls++;
+    const b = JSON.parse(opts.body),
+      prompt = b.input.at(-1).content;
+    assert.equal(b.store, false);
+    assert.equal(b.stream, true);
+    assert.ok(Array.isArray(b.input));
+    if (prompt === "reason") assert.deepEqual(b.reasoning, { effort: "low" });
+    if (prompt === "http-limit")
+      return Response.json(
+        { error: { code: "subscription_sharing_usage_limit_exceeded" } },
+        { status: 429 },
+      );
+    const response = {
+      id: "resp_demo",
+      object: "response",
+      created_at: 1,
+      model: b.model,
+      status: "completed",
+      output: [
+        {
+          id: "msg_demo",
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "OK", annotations: [] }],
+          status: "completed",
+        },
+      ],
+      usage: {
+        input_tokens: 386,
+        input_tokens_details: { cached_tokens: prompt === "cached" ? 100 : 0 },
+        output_tokens: 11,
+        total_tokens: 397,
+      },
+    };
+    const event = (type, fields) =>
+      new TextEncoder().encode(
+        "event: " +
+          type +
+          "\ndata: " +
+          JSON.stringify({ type, ...fields }) +
+          "\n\n",
+      );
+    return new Response(
+      new ReadableStream({
+        async start(c) {
+          c.enqueue(event("response.output_text.delta", { delta: "OK" }));
+          if (prompt === "hold")
+            await new Promise((resolve) => {
+              finishHeld = resolve;
+            });
+          else await delay(60);
+          try {
+            if (prompt !== "interrupt") {
+              if (prompt === "failed") {
+                response.status = "failed";
+                response.error = {
+                  code: "subscription_sharing_usage_limit_exceeded",
+                };
+              }
+              if (prompt === "incomplete") response.status = "incomplete";
+              c.enqueue(event("response." + response.status, { response }));
+            }
+            c.close();
+          } catch {}
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  initAdmin("mock-password-test");
+  const srv = createApp(client).listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  const base = "http://127.0.0.1:" + srv.address().port;
+  t.after(async () => {
+    globalThis.fetch = native;
+    srv.closeAllConnections();
+    await new Promise((r) => srv.close(r));
+    db.close();
+    rmSync(process.env.DATA_DIR, { recursive: true, force: true });
+  });
+  let cookie = "";
+  const admin = (path, data, method) =>
+    native(base + "/admin/api/" + path, {
+      method: method || (data ? "POST" : "GET"),
+      headers: { "content-type": "application/json", cookie },
+      body: data && JSON.stringify(data),
+    });
+  assert.equal((await admin("users")).status, 401);
+  cookie = (await admin("login", { password: "mock-password-test" })).headers
+    .get("set-cookie")
+    .split(";")[0];
+  await admin("users", { name: "tinsiag" });
+  await admin("channel", { name: "devin" }, "PUT");
+  const key = async (name, quota) =>
+    (await (await admin("keys", { user_id: 1, name, quota })).json()).token;
+  const a = await key("模型测试", 390),
+    b = await key("第二把", null),
+    limited = await key("限制并发的额度密钥", 390);
+  const sdk = (k) =>
+    new OpenAI({ baseURL: base + "/v1", apiKey: k, maxRetries: 0 });
+  const request = (k, input, extra = {}) =>
+    sdk(k).responses.create({ model: "test-model", input, ...extra });
+  assert.equal((await admin("prices")).status, 404);
+  assert.equal((await sdk(a).models.list()).data[0].id, "test-model");
+  assert.equal((await (await admin("channel")).json()).concurrency, 4);
+  assert.equal((await request(a, "hello")).output_text, "OK");
+  await assert.rejects(request(a, "again"), (e) => e.status === 429);
+  const early = one("SELECT * FROM logs WHERE status='completed'");
+  assert.equal(early.cost, null);
+  run("UPDATE logs SET cost=0.01, price='legacy' WHERE id=?", early.id);
+  finish(early.id, { status: "failed" });
+  assert.equal(one("SELECT used FROM keys WHERE id=1").used, 397);
+  const stream = await request(b, "stream", { stream: true });
+  const iter = stream[Symbol.asyncIterator]();
+  assert.equal((await iter.next()).value.delta, "OK");
+  assert.equal(
+    (await request(b, "reason", { reasoning: { effort: "low" } })).output_text,
+    "OK",
+  );
+  assert.equal((await iter.next()).value.type, "response.completed");
+  await iter.return();
+  const setConcurrency = (concurrency) =>
+    admin("channel", { name: "devin", concurrency }, "PUT");
+  assert.equal((await setConcurrency(17)).status, 400);
+  assert.equal((await setConcurrency(1)).status, 200);
+  async function waitQueued(prompt) {
+    for (let i = 0; i < 50; i++) {
+      if (
+        one(
+          "SELECT 1 FROM logs l JOIN bodies b USING(id) WHERE l.status='running' AND json_extract(b.request,'$.input')=?",
+          prompt,
+        )
+      )
+        return;
+      await delay(10);
+    }
+    assert.fail("The waiting request was not logged");
+  }
+  const hold = (await request(b, "hold", { stream: true }))[
+    Symbol.asyncIterator
+  ]();
+  assert.equal((await hold.next()).value.delta, "OK");
+  const beforeQueue = calls;
+  const queued = request(b, "queued");
+  await waitQueued("queued");
+  assert.equal(calls, beforeQueue);
+  assert.equal((await setConcurrency(2)).status, 200);
+  assert.equal((await queued).output_text, "OK");
+  finishHeld();
+  assert.equal((await hold.next()).value.type, "response.completed");
+  await hold.return();
+
+  const finiteHold = (await request(limited, "hold", { stream: true }))[
+    Symbol.asyncIterator
+  ]();
+  await finiteHold.next();
+  const beforeFinite = calls;
+  const refused = assert.rejects(
+    request(limited, "after-quota"),
+    (e) => e.status === 429 && e.code === "quota_exhausted",
+  );
+  await waitQueued("after-quota");
+  assert.equal(calls, beforeFinite);
+  finishHeld();
+  await finiteHold.next();
+  await refused;
+  assert.equal(calls, beforeFinite);
+  await finiteHold.return();
+  await request(b, [
+    { role: "user", content: "one" },
+    { role: "assistant", content: "two" },
+    { role: "user", content: "cached" },
+  ]);
+  assert.equal(one("SELECT cached FROM logs WHERE cached=100").cached, 100);
+  await assert.rejects(request(b, "interrupt"), (e) => e.status === 502);
+  await assert.rejects(request(b, "failed"), (e) => e.status === 429);
+  await assert.rejects(request(b, "http-limit"), (e) => e.status === 429);
+  assert.equal((await request(b, "incomplete")).status, "incomplete");
+  await assert.rejects(
+    request(b, "bad", { store: true }),
+    (e) => e.status === 400,
+  );
+  const before = calls;
+  await admin("keys/2", { enabled: true, quota: null, expires: 1 }, "PUT");
+  await assert.rejects(request(b, "expired"), (e) => e.status === 403);
+  await admin("keys/2", { enabled: false, quota: null }, "PUT");
+  await assert.rejects(request(b, "disabled"), (e) => e.status === 403);
+  assert.equal(before, calls);
+  await admin("keys/2", { enabled: true, quota: null }, "PUT");
+  const raw = await exec("curl", [
+    "-fsSN",
+    base + "/v1/responses",
+    "-H",
+    "Authorization: Bearer " + b,
+    "--json",
+    JSON.stringify({ model: "test-model", input: "curl", stream: true }),
+  ]);
+  assert.match(raw.stdout, /event: response.completed/);
+  if (process.env.PYTHON_E2E) {
+    const result = await exec(
+      "uv",
+      [
+        "run",
+        "--with",
+        "openai",
+        "--with",
+        "playwright",
+        "python",
+        "test/client.py",
+        base,
+        b,
+      ],
+      { timeout: 150000 },
+    );
+    assert.match(result.stdout, /Browser and Python SDK passed/);
+  }
+  const logs = await (await admin("logs?user=tinsiag&status=completed")).json();
+  assert.ok(logs.total >= 3);
+  assert.ok(logs.rows.every((row) => !("cost" in row) && !("price" in row)));
+  const stats = await (await admin("stats")).json();
+  assert.equal("cost" in stats.summary, false);
+  const detail = await (await admin("logs/" + early.id)).json();
+  assert.equal("cost" in detail, false);
+  assert.equal("price" in detail, false);
+  assert.match(detail.request, /hello/);
+  assert.match(detail.reply, /OK/);
+  run("UPDATE logs SET ts=0 WHERE id=?", early.id);
+  cleanup();
+  assert.equal(one("SELECT id FROM bodies WHERE id=?", early.id), undefined);
+  assert.equal(one("SELECT input FROM logs WHERE id=?", early.id).input, 386);
+  assert.equal(
+    one("SELECT input FROM logs WHERE status='interrupted'").input,
+    null,
+  );
+  assert.ok(
+    !JSON.stringify(all("SELECT * FROM bodies")).includes("test-oauth-secret"),
+  );
+});
