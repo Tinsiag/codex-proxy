@@ -109,6 +109,11 @@ test("Responses transport, management, quota and retention with a legacy log sch
     rmSync(process.env.DATA_DIR, { recursive: true, force: true });
   });
   let cookie = "";
+  const responsesInfo = await native(base + "/v1/responses");
+  assert.equal(responsesInfo.status, 200);
+  const info = await responsesInfo.json();
+  assert.equal(info.method, "POST");
+  assert.equal(info.base_url_path, "/v1");
   const admin = (path, data, method) =>
     native(base + "/admin/api/" + path, {
       method: method || (data ? "POST" : "GET"),

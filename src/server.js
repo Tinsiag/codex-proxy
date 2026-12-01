@@ -381,6 +381,16 @@ export function createApp(
       release?.();
     }
   }
+  app.get("/v1/responses", (req, res) => {
+    res.json({
+      endpoint: "/v1/responses",
+      base_url_path: "/v1",
+      method: "POST",
+      authorization: "Bearer <代理 API Key>",
+      content_type: "application/json",
+      required_fields: ["model", "input"],
+    });
+  });
   app.post("/v1/responses", authorize, inference);
   app.use(
     "/admin/api",
