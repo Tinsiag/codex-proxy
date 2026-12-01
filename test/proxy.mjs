@@ -231,6 +231,25 @@ test("Responses transport, management, quota and retention with a legacy log sch
     JSON.stringify({ model: "test-model", input: "curl", stream: true }),
   ]);
   assert.match(raw.stdout, /event: response.completed/);
+  const getUrl = new URL(base + "/v1/responses");
+  getUrl.search = new URLSearchParams({ model: "test-model", input: "GET + 中文" });
+  const headers = { Authorization: "Bearer " + b };
+  const beforeGet = calls;
+  assert.equal((await native(getUrl)).status, 401);
+  assert.equal((await native(getUrl, { method: "HEAD", headers })).status, 200);
+  assert.equal(calls, beforeGet);
+  const getResponse = await native(getUrl, { headers });
+  assert.equal(getResponse.status, 200);
+  assert.equal(getResponse.headers.get("cache-control"), "no-store");
+  assert.equal((await getResponse.json()).output[0].content[0].text, "OK");
+  assert.equal(calls, beforeGet + 1);
+  getUrl.searchParams.set("stream", "true");
+  const getStream = await native(getUrl, { headers });
+  assert.equal(getStream.headers.get("cache-control"), "no-store");
+  assert.match(await getStream.text(), /event: response.completed/);
+  getUrl.searchParams.append("input", "duplicate");
+  assert.equal((await native(getUrl, { headers })).status, 400);
+  assert.equal(calls, beforeGet + 2);
   if (process.env.PYTHON_E2E) {
     const result = await exec(
       "uv",

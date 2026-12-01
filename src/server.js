@@ -279,7 +279,7 @@ export function createApp(
       if (!res.headersSent) {
         res.set({
           "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-cache",
+          "Cache-Control": req.method === "GET" ? "no-store" : "no-cache",
           "X-Accel-Buffering": "no",
         });
         res.flushHeaders();
@@ -381,15 +381,32 @@ export function createApp(
       release?.();
     }
   }
-  app.get("/v1/responses", (req, res) => {
+  app.get("/v1/responses", (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    if (req.method === "GET" && Object.keys(req.query).length)
+      return next("route");
     res.json({
       endpoint: "/v1/responses",
       base_url_path: "/v1",
       method: "POST",
+      methods: ["GET", "POST"],
       authorization: "Bearer <代理 API Key>",
       content_type: "application/json",
       required_fields: ["model", "input"],
+      get_query: ["model", "input", "instructions", "stream"],
     });
+  });
+  app.get("/v1/responses", authorize, (req, res) => {
+    const { model, input, instructions, stream, ...unknown } = req.query;
+    if (Object.keys(unknown).length)
+      fail(400, "不支持查询参数 " + Object.keys(unknown)[0]);
+    if (typeof model !== "string" || typeof input !== "string" ||
+        (instructions !== undefined && typeof instructions !== "string"))
+      fail(400, "model 和 input 必须提供一次，instructions 最多提供一次");
+    if (stream !== undefined && stream !== "true" && stream !== "false")
+      fail(400, "stream 须为 true 或 false");
+    req.body = { model, input, instructions, stream: stream === "true" };
+    return inference(req, res);
   });
   app.post("/v1/responses", authorize, inference);
   app.use(
