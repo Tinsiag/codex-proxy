@@ -25,6 +25,8 @@ const requestFields = new Set([
   "reasoning",
   "stream",
   "store",
+  "tool_choice",
+  "parallel_tool_calls",
 ]);
 const maxQueued = 32;
 
@@ -52,7 +54,24 @@ function prepare(b) {
       : b.input;
   if (!Array.isArray(input) || !input.length)
     fail(400, "input 须为文本或消息数组");
+  if (b.parallel_tool_calls !== undefined && typeof b.parallel_tool_calls !== "boolean")
+    fail(400, "parallel_tool_calls 须为布尔值");
   for (const m of input) {
+    if (m?.type === "additional_tools") {
+      if (m.role !== "developer" || !Array.isArray(m.tools) || !m.tools.length)
+        fail(400, "additional_tools 须包含开发者工具定义");
+      continue;
+    }
+    if (["function_call", "custom_tool_call", "function_call_output",
+      "custom_tool_call_output"].includes(m?.type)) {
+      if (typeof m.call_id !== "string" || !m.call_id)
+        fail(400, "工具调用须包含 call_id");
+      if (m.type.endsWith("_output") ? typeof m.output !== "string" :
+        typeof m.name !== "string" || !m.name ||
+        typeof (m.type === "function_call" ? m.arguments : m.input) !== "string")
+        fail(400, "工具调用内容无效");
+      continue;
+    }
     if (
       !m ||
       !["user", "developer", "assistant"].includes(m.role) ||
@@ -86,6 +105,13 @@ function bodyJSON(b) {
   );
 }
 function chatCompletion(response) {
+  const toolCalls = (response.output || [])
+    .filter((item) => ["function_call", "custom_tool_call"].includes(item.type))
+    .map((item) => item.type === "function_call"
+      ? { id: item.call_id, type: "function",
+          function: { name: item.name, arguments: item.arguments } }
+      : { id: item.call_id, type: "custom",
+          custom: { name: item.name, input: item.input } });
   const content = (response.output || [])
     .filter((item) => item.type === "message" && item.role === "assistant")
     .flatMap((item) => item.content || []);
@@ -102,9 +128,13 @@ function chatCompletion(response) {
     model: response.model,
     choices: [{
       index: 0,
-      message: { role: "assistant", content: text || null, refusal: refusal || null },
+      message: {
+        role: "assistant", content: text || null, refusal: refusal || null,
+        ...(toolCalls.length && { tool_calls: toolCalls }),
+      },
       finish_reason: incomplete === "max_output_tokens" ? "length" :
-        incomplete === "content_filter" ? "content_filter" : "stop",
+        incomplete === "content_filter" ? "content_filter" :
+        toolCalls.length ? "tool_calls" : "stop",
     }],
     ...(usage && { usage: {
       prompt_tokens: usage.input_tokens,
@@ -112,6 +142,95 @@ function chatCompletion(response) {
       total_tokens: usage.total_tokens ?? usage.input_tokens + usage.output_tokens,
     } }),
   };
+}
+
+function chatInput(messages, tools) {
+  if (!Array.isArray(messages) || !messages.length)
+    fail(400, "messages 至少须含一条有效消息");
+  const input = [];
+  const callTypes = new Map();
+  if (tools !== undefined) {
+    if (!Array.isArray(tools)) fail(400, "tools 须为数组");
+    const definitions = tools.map((tool) => {
+      const type = tool?.type;
+      const definition = tool?.[type];
+      if (!["function", "custom"].includes(type) ||
+          typeof definition?.name !== "string" || !definition.name)
+        fail(400, "tools 须为有效的 function 或 custom 工具定义");
+      return type === "function"
+        ? { type, name: definition.name, description: definition.description,
+            parameters: definition.parameters ?? null, strict: definition.strict ?? false }
+        : { type, name: definition.name, description: definition.description,
+            format: definition.format };
+    });
+    if (definitions.length)
+      input.push({ type: "additional_tools", role: "developer", tools: definitions });
+  }
+  for (const message of messages) {
+    const { role, content, tool_call_id, tool_calls } = message || {};
+    if (!["system", "developer", "user", "assistant", "tool"].includes(role))
+      fail(400, "messages 包含无效角色");
+    if (tool_calls !== undefined && (role !== "assistant" || !Array.isArray(tool_calls)))
+      fail(400, "tool_calls 须为 assistant 消息中的数组");
+    if (role === "tool") {
+      if (typeof tool_call_id !== "string" || !tool_call_id)
+        fail(400, "tool 消息须包含 tool_call_id");
+      const output = Array.isArray(content) && content.every(
+        (part) => part?.type === "text" && typeof part.text === "string",
+      ) ? content.map((part) => part.text).join("") : content;
+      if (typeof output !== "string") fail(400, "tool 消息内容须为文本");
+      input.push({
+        type: callTypes.get(tool_call_id) === "custom"
+          ? "custom_tool_call_output" : "function_call_output",
+        call_id: tool_call_id,
+        output,
+      });
+      continue;
+    }
+    const emptyContent = content == null || content === "" ||
+      (Array.isArray(content) && content.length === 0);
+    if (!emptyContent || !tool_calls?.length) {
+      const converted = Array.isArray(content) ? content.map((part) => {
+        if (part?.type === "text" && typeof part.text === "string")
+          return { type: role === "assistant" ? "output_text" : "input_text",
+            text: part.text, ...(role === "assistant" && { annotations: [] }) };
+        if (role === "user" && part?.type === "image_url" &&
+            typeof part.image_url?.url === "string")
+          return { type: "input_image", image_url: part.image_url.url,
+            detail: part.image_url.detail ?? "auto" };
+        fail(400, "messages 包含不支持的内容类型");
+      }) : content;
+      if (typeof converted !== "string" && !Array.isArray(converted))
+        fail(400, "messages 消息内容无效");
+      input.push({ role: role === "system" ? "developer" : role, content: converted });
+    }
+    for (const call of tool_calls || []) {
+      const { id, type } = call || {};
+      const details = call?.[type];
+      if (!["function", "custom"].includes(type) || typeof id !== "string" || !id ||
+          typeof details?.name !== "string" || !details.name)
+        fail(400, "assistant 消息包含无效工具调用");
+      const field = type === "function" ? "arguments" : "input";
+      if (typeof details[field] !== "string")
+        fail(400, "工具调用参数须为字符串");
+      callTypes.set(id, type);
+      input.push({
+        type: type === "function" ? "function_call" : "custom_tool_call",
+        call_id: id, name: details.name, [field]: details[field],
+      });
+    }
+  }
+  return input;
+}
+
+function chatToolChoice(choice) {
+  if (choice === undefined || ["auto", "none", "required"].includes(choice))
+    return choice;
+  const type = choice?.type;
+  const name = choice?.[type]?.name;
+  if (!["function", "custom"].includes(type) || typeof name !== "string" || !name)
+    fail(400, "tool_choice 无效");
+  return { type, name };
 }
 async function upstream(client, body, signal, onEvent) {
   return client.withSession(async (token, authSignal) => {
@@ -440,7 +559,9 @@ export function createApp(
   });
   app.post("/v1/responses", authorize, inference);
   app.post("/v1/chat/completions", authorize, (req, res) => {
-    const { model, messages, stream, temperature, ...unknown } = req.body || {};
+    const {
+      model, messages, stream, temperature, tools, tool_choice, parallel_tool_calls, ...unknown
+    } = req.body || {};
     if (Object.keys(unknown).length)
       fail(400, "不支持参数 " + Object.keys(unknown)[0]);
     if (stream !== undefined && stream !== false)
@@ -448,16 +569,13 @@ export function createApp(
     if (temperature !== undefined &&
         (!Number.isFinite(temperature) || temperature < 0 || temperature > 2))
       fail(400, "temperature 须为 0 到 2 之间的数字");
-    if (!Array.isArray(messages) || !messages.length ||
-        messages.some((message) => !message ||
-          typeof message.content !== "string" ||
-          !["system", "developer", "user", "assistant"].includes(message.role)))
-      fail(400, "messages 至少须含一条有效的文本消息");
     // The upstream channel uses the selected model's default sampling settings.
-    req.body = { model, input: messages.map(({ role, content }) => ({
-      role: role === "system" ? "developer" : role,
-      content,
-    })) };
+    req.body = {
+      model,
+      input: chatInput(messages, tools),
+      tool_choice: chatToolChoice(tool_choice),
+      parallel_tool_calls,
+    };
     res.locals.chatCompletion = true;
     return inference(req, res);
   });

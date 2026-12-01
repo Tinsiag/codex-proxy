@@ -62,6 +62,32 @@ test("Responses transport, management, quota and retention with a legacy log sch
         total_tokens: 397,
       },
     };
+    if (prompt === "Call tools") {
+      assert.equal(b.tool_choice, "required");
+      assert.equal(b.parallel_tool_calls, true);
+      assert.deepEqual(b.input[0], {
+        type: "additional_tools", role: "developer",
+        tools: [
+          { type: "function", name: "get_status", parameters: null, strict: false },
+          { type: "custom", name: "read_note", format: { type: "text" } },
+        ],
+      });
+      response.output = [
+        { type: "function_call", id: "fc_1", call_id: "call_1",
+          name: "get_status", arguments: "{}" },
+        { type: "custom_tool_call", id: "ctc_2", call_id: "call_2",
+          name: "read_note", input: "summary" },
+      ];
+    }
+    if (b.input.at(-1).type === "custom_tool_call_output") {
+      assert.equal(b.tool_choice, "none");
+      assert.deepEqual(b.input.slice(-4), [
+        { type: "function_call", call_id: "call_1", name: "get_status", arguments: "{}" },
+        { type: "custom_tool_call", call_id: "call_2", name: "read_note", input: "summary" },
+        { type: "function_call_output", call_id: "call_1", output: "ready" },
+        { type: "custom_tool_call_output", call_id: "call_2", output: "done" },
+      ]);
+    }
     const event = (type, fields) =>
       new TextEncoder().encode(
         "event: " +
@@ -259,13 +285,13 @@ test("Responses transport, management, quota and retention with a legacy log sch
       { role: "user", content: "OCS compatibility test" },
     ],
   });
-  const chat = (token) => native(chatUrl, {
+  const chat = (token, body = chatBody) => native(chatUrl, {
     method: "POST",
     headers: {
       Authorization: "Bearer " + token,
       "Content-Type": "application/json",
     },
-    body: chatBody,
+    body,
   });
   assert.equal((await chat("invalid")).status, 401);
   assert.equal((await chat(a)).status, 429);
@@ -282,6 +308,39 @@ test("Responses transport, management, quota and retention with a legacy log sch
   ).request);
   assert.equal(forwardedChat.input[0].role, "developer");
   assert.equal(forwardedChat.input[0].content, "Give a short answer.");
+  const toolRequest = {
+    model: "test-model",
+    messages: [{ role: "user", content: "Call tools" }],
+    tools: [
+      { type: "function", function: { name: "get_status" } },
+      { type: "custom", custom: { name: "read_note", format: { type: "text" } } },
+    ],
+    tool_choice: "required",
+    parallel_tool_calls: true,
+  };
+  const toolResponse = await chat(b, JSON.stringify(toolRequest));
+  assert.equal(toolResponse.status, 200);
+  const [toolChoice] = (await toolResponse.json()).choices;
+  assert.equal(toolChoice.finish_reason, "tool_calls");
+  assert.equal(toolChoice.message.content, null);
+  assert.deepEqual(toolChoice.message.tool_calls, [
+    { id: "call_1", type: "function", function: { name: "get_status", arguments: "{}" } },
+    { id: "call_2", type: "custom", custom: { name: "read_note", input: "summary" } },
+  ]);
+  const followUp = await chat(b, JSON.stringify({
+    ...toolRequest,
+    tool_choice: "none",
+    messages: [
+      ...toolRequest.messages,
+      toolChoice.message,
+      { role: "tool", tool_call_id: "call_1", content: "ready" },
+      { role: "tool", tool_call_id: "call_2", content: [{ type: "text", text: "done" }] },
+    ],
+  }));
+  assert.equal(followUp.status, 200);
+  assert.equal((await followUp.json()).choices[0].message.content, "OK");
+  const invalidTools = await chat(b, JSON.stringify({ ...toolRequest, tools: [{}] }));
+  assert.equal(invalidTools.status, 400);
   if (process.env.PYTHON_E2E) {
     const result = await exec(
       "uv",

@@ -43,7 +43,7 @@ node dist/auth.js login | ssh -T your-user@your-server 'cd /opt/codex-proxy && d
 
 ## 3. 调用
 
-OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat/completions`。OCS 的「AI 接口地址」可填写 `https://你的域名/v1`，脚本会追加 `/chat/completions`。此兼容入口支持非流式文本请求，接受 `temperature` 参数并使用渠道模型的默认采样设置。
+OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat/completions`。OCS 的「AI 接口地址」可填写 `https://你的域名/v1`，脚本会追加 `/chat/completions`。此兼容入口支持非流式请求及 `function`、`custom` 工具，接受 `temperature` 参数并使用渠道模型的默认采样设置。收到 `finish_reason: "tool_calls"` 后，客户端执行 `message.tool_calls` 中的工具，保留该助手消息，把结果作为带相同 `tool_call_id` 的 `role: "tool"` 消息连同历史发回。
 
 `/v1/responses` 支持用 GET 发送纯文本请求。查询参数使用 `model` 和 `input`，可选 `instructions` 和 `stream=true`，代理密钥仍通过 `Authorization: Bearer ...` 请求头传入。直接打开无查询参数的地址会显示接口用法。SDK 和包含复杂消息的请求继续使用 POST。
 
