@@ -169,6 +169,23 @@ test("Admin browser login validates OAuth callback and keeps tokens on the serve
   const consent = new URL(retry.signIn.url);
   assert.equal(consent.searchParams.get("prompt"), "consent");
   assert.equal(consent.searchParams.get("client_id"), "local-test-client");
+  const submit = (session, url) =>
+    admin("channel/sign-in/callback", session, { callbackUrl: String(url) });
+  assert.equal((await submit(cookie, callback)).status, 400);
+  callback.searchParams.set("state", consent.searchParams.get("state"));
+  callback.searchParams.delete("client_id");
+  assert.equal((await submit("", callback)).status, 401);
+  assert.equal((await submit(other, callback)).status, 400);
+  assert.equal((await submit(cookie, "https://example.test" + callback.pathname + callback.search)).status, 400);
+  assert.equal(exchanges, 1);
+  authorization = consent;
+  assert.equal((await submit(cookie, callback)).status, 202);
+  await waitStatus(cookie, (value) => value.signIn.status === "completed");
+  assert.equal(exchanges, 2);
+  assert.equal((await submit(cookie, callback)).status, 400);
+
+  assert.equal((await admin("channel/sign-in", cookie, { reconsent: true })).status, 202);
+  await waitStatus(cookie, (value) => value.signIn.url);
   await admin("channel/cancel-sign-in", cookie, {});
   const cancelled = await waitStatus(
     cookie,

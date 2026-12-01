@@ -232,6 +232,11 @@ export function management(client, handleInference, browserSignIn, dispatch) {
     browserSignIn.cancel(client, req.sessionDigest);
     res.json({ ok: true });
   });
+  api.post("/channel/sign-in/callback", (req, res) => {
+    if (!browserSignIn.submitCallback(req.sessionDigest, req.body?.callbackUrl))
+      fail(400, "回调链接无效或授权已结束，请核对完整链接或重新发起授权。");
+    res.status(202).json({ ok: true });
+  });
   api.post("/channel/disconnect", async (req, res) => {
     if (browserSignIn.busy) fail(409, "请先完成或取消当前授权。");
     try {

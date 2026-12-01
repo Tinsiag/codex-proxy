@@ -175,29 +175,20 @@ async function listenForCallback(port: number, state: string, savedClientId: str
   };
   const script = 'history.replaceState(null, "", "/auth/complete");';
   const scriptHash = createHash("sha256").update(script).digest("base64");
-  const handler: RequestListener = (request, response) => {
-    response.setHeader("Cache-Control", "no-store");
-    response.setHeader("Referrer-Policy", "no-referrer");
-    response.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
-    let url: URL;
-    try { url = new URL(request.url ?? "/", `http://127.0.0.1:${selectedPort}`); }
-    catch { response.writeHead(400).end("Invalid request"); return; }
-    if (request.method !== "GET" || request.headers.host !== `127.0.0.1:${selectedPort}` || url.origin !== `http://127.0.0.1:${selectedPort}` || url.pathname !== CALLBACK_PATH || settled) {
-      response.writeHead(404).end("Not found");
-      return;
-    }
+  const callbackOrigin = () => `http://127.0.0.1:${selectedPort}`;
+  const matchesCallback = (url: URL) =>
+    url.origin === callbackOrigin() && url.pathname === CALLBACK_PATH && !settled;
+  const accept = (url: URL) => {
+    if (!matchesCallback(url) || url.username || url.password || url.hash) return false;
     const returnedState = Buffer.from(url.searchParams.get("state") ?? "");
     const expectedState = Buffer.from(state);
     if (url.searchParams.getAll("state").length !== 1 || returnedState.length !== expectedState.length || !timingSafeEqual(returnedState, expectedState)) {
       // Unrelated loopback requests must not consume the pending browser transaction.
-      response.writeHead(400).end("Invalid sign-in state. Return to the browser tab that started sign-in.");
-      return;
+      return false;
     }
-    response.setHeader("Content-Type", "text/html; charset=utf-8");
-    response.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Return to your app</title><style>body{font:17px system-ui;max-width:32rem;margin:18vh auto;padding:24px;color:#202123}h1{font-size:26px}</style><h1>Return to your app</h1><p>The app will finish checking your ChatGPT connection. You can close this tab.</p><script>${script}</script></html>`);
     if (url.searchParams.has("error")) {
       finish(apiError({ error: url.searchParams.get("error") }));
-      return;
+      return true;
     }
     const code = url.searchParams.get("code");
     const returnedClientId = url.searchParams.get("client_id");
@@ -206,12 +197,31 @@ async function listenForCallback(port: number, state: string, savedClientId: str
         !clientId || !/^[a-zA-Z0-9_-]{1,200}$/.test(clientId) || clientId === "dynamic_agent_client" ||
         (savedClientId !== undefined && returnedClientId !== null && savedClientId !== returnedClientId)) {
       finish(new ChatGPTError("registration_incomplete", "ChatGPT did not complete app registration. Please try signing in again."));
-      return;
+      return true;
     }
     finish({ code, clientId });
+    return true;
+  };
+  const handler: RequestListener = (request, response) => {
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Referrer-Policy", "no-referrer");
+    response.setHeader("Content-Security-Policy", `default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`);
+    let url: URL;
+    try { url = new URL(request.url ?? "/", callbackOrigin()); }
+    catch { response.writeHead(400).end("Invalid request"); return; }
+    if (request.method !== "GET" || request.headers.host !== `127.0.0.1:${selectedPort}` || !matchesCallback(url)) {
+      response.writeHead(404).end("Not found");
+      return;
+    }
+    if (!accept(url)) {
+      response.writeHead(400).end("Invalid sign-in state. Return to the browser tab that started sign-in.");
+      return;
+    }
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Return to your app</title><style>body{font:17px system-ui;max-width:32rem;margin:18vh auto;padding:24px;color:#202123}h1{font-size:26px}</style><h1>Return to your app</h1><p>The app will finish checking your ChatGPT connection. You can close this tab.</p><script>${script}</script></html>`);
   };
   if (mountCallback) {
-    const unmount = mountCallback(handler);
+    const unmount = mountCallback(handler, accept);
     const close = () => {
       signal.removeEventListener("abort", abort);
       unmount();

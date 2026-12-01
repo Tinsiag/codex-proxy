@@ -58,7 +58,7 @@ export interface ChatGPTConfig {
   /** Port of the IPv4 loopback callback, or 0 to select an available port. */
   redirectPort: number;
   /** Attach the callback to an existing server on a configured loopback URL. */
-  mountCallback?: (handler: import("node:http").RequestListener) => () => void;
+  mountCallback?: (handler: import("node:http").RequestListener, accept: (url: URL) => boolean) => () => void;
   storageDir?: string;
   /** Required; credentials are never persisted without this provider. */
   credentialEncryption: CredentialEncryption;

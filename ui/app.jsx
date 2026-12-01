@@ -307,8 +307,8 @@ function ChatGPTConnection({ data, act, update }) {
       </div>
       {signIn.status === "pending" && (
         <p className="connection-note">
-          在新标签页中选择 ChatGPT
-          账号和工作区，并允许使用套餐额度。授权后回到此页。
+          在新标签页中完成 ChatGPT 授权。如果跳转到 127.0.0.1 后显示无法连接，
+          请复制地址栏中的完整链接，回到这里提交。
         </p>
       )}
       {signIn.status === "busy" && (
@@ -361,6 +361,30 @@ function ChatGPTConnection({ data, act, update }) {
           </button>
         )}
       </div>
+      {signIn.url && (
+        <details>
+          <summary>手动提交授权回调</summary>
+          <Form
+            act={act}
+            label="提交授权回调"
+            submit={async ({ callbackUrl }, form) => {
+              await api("channel/sign-in/callback", "POST", { callbackUrl });
+              form.reset();
+              await update();
+            }}
+          >
+            <Field
+              title="完整回调链接"
+              name="callbackUrl"
+              type="password"
+              autoComplete="off"
+              required
+              maxLength={16384}
+              spellCheck={false}
+            />
+          </Form>
+        </details>
+      )}
     </section>
   );
 }

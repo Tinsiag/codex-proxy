@@ -79,6 +79,7 @@ export function serverVault(options) {
 
 export function createBrowserSignIn() {
   let callback;
+  let acceptCallback;
   let attempt;
 
   return {
@@ -86,10 +87,13 @@ export function createBrowserSignIn() {
       redirectPort: Number(
         process.env.OAUTH_CALLBACK_PORT || process.env.PORT || 8080,
       ),
-      mountCallback(handler) {
+      mountCallback(handler, accept) {
         callback = handler;
+        acceptCallback = accept;
         return () => {
-          if (callback === handler) callback = undefined;
+          if (callback !== handler) return;
+          callback = undefined;
+          acceptCallback = undefined;
         };
       },
       openBrowser(url) {
@@ -100,6 +104,18 @@ export function createBrowserSignIn() {
     callback(req, res) {
       if (callback) callback(req, res);
       else res.status(404).send("没有待处理的 ChatGPT 授权，请返回管理后台。");
+    },
+    submitCallback(owner, value) {
+      if (attempt?.status !== "pending" || attempt.owner !== owner)
+        return false;
+      if (typeof value !== "string" || value.length > 16384) return false;
+      let url;
+      try {
+        url = new URL(value);
+      } catch {
+        return false;
+      }
+      return acceptCallback?.(url) === true;
     },
     status(owner) {
       if (attempt && attempt.owner === owner) {
