@@ -85,6 +85,34 @@ function bodyJSON(b) {
         : v,
   );
 }
+function chatCompletion(response) {
+  const content = (response.output || [])
+    .filter((item) => item.type === "message" && item.role === "assistant")
+    .flatMap((item) => item.content || []);
+  const text = content.filter((part) => part.type === "output_text")
+    .map((part) => part.text).join("");
+  const refusal = content.filter((part) => part.type === "refusal")
+    .map((part) => part.refusal).join("");
+  const usage = response.usage;
+  const incomplete = response.incomplete_details?.reason;
+  return {
+    id: response.id,
+    object: "chat.completion",
+    created: response.created_at,
+    model: response.model,
+    choices: [{
+      index: 0,
+      message: { role: "assistant", content: text || null, refusal: refusal || null },
+      finish_reason: incomplete === "max_output_tokens" ? "length" :
+        incomplete === "content_filter" ? "content_filter" : "stop",
+    }],
+    ...(usage && { usage: {
+      prompt_tokens: usage.input_tokens,
+      completion_tokens: usage.output_tokens,
+      total_tokens: usage.total_tokens ?? usage.input_tokens + usage.output_tokens,
+    } }),
+  };
+}
 async function upstream(client, body, signal, onEvent) {
   return client.withSession(async (token, authSignal) => {
     const sdk = new OpenAI({
@@ -339,7 +367,9 @@ export function createApp(
           "上游请求失败",
           outcome.error || "upstream_error",
         );
-      else res.json(outcome.response);
+      else res.json(res.locals.chatCompletion
+        ? chatCompletion(outcome.response)
+        : outcome.response);
     } catch (e) {
       const code = reason(e);
       if (!done) {
@@ -409,6 +439,28 @@ export function createApp(
     return inference(req, res);
   });
   app.post("/v1/responses", authorize, inference);
+  app.post("/v1/chat/completions", authorize, (req, res) => {
+    const { model, messages, stream, temperature, ...unknown } = req.body || {};
+    if (Object.keys(unknown).length)
+      fail(400, "不支持参数 " + Object.keys(unknown)[0]);
+    if (stream !== undefined && stream !== false)
+      fail(400, "此 Chat Completions 接口仅支持非流式请求");
+    if (temperature !== undefined &&
+        (!Number.isFinite(temperature) || temperature < 0 || temperature > 2))
+      fail(400, "temperature 须为 0 到 2 之间的数字");
+    if (!Array.isArray(messages) || !messages.length ||
+        messages.some((message) => !message ||
+          typeof message.content !== "string" ||
+          !["system", "developer", "user", "assistant"].includes(message.role)))
+      fail(400, "messages 至少须含一条有效的文本消息");
+    // The upstream channel uses the selected model's default sampling settings.
+    req.body = { model, input: messages.map(({ role, content }) => ({
+      role: role === "system" ? "developer" : role,
+      content,
+    })) };
+    res.locals.chatCompletion = true;
+    return inference(req, res);
+  });
   app.use(
     "/admin/api",
     management(client, inference, browserSignIn, queue.dispatch),

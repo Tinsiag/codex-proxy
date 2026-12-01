@@ -250,6 +250,38 @@ test("Responses transport, management, quota and retention with a legacy log sch
   getUrl.searchParams.append("input", "duplicate");
   assert.equal((await native(getUrl, { headers })).status, 400);
   assert.equal(calls, beforeGet + 2);
+  const chatUrl = base + "/v1/chat/completions";
+  const chatBody = JSON.stringify({
+    model: "test-model",
+    temperature: 0.1,
+    messages: [
+      { role: "system", content: "Give a short answer." },
+      { role: "user", content: "OCS compatibility test" },
+    ],
+  });
+  const chat = (token) => native(chatUrl, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+    },
+    body: chatBody,
+  });
+  assert.equal((await chat("invalid")).status, 401);
+  assert.equal((await chat(a)).status, 429);
+  const chatResponse = await chat(b);
+  assert.equal(chatResponse.status, 200);
+  const chatResult = await chatResponse.json();
+  assert.equal(chatResult.object, "chat.completion");
+  assert.equal(chatResult.choices[0].message.content, "OK");
+  assert.equal(chatResult.choices[0].finish_reason, "stop");
+  assert.equal(chatResult.usage.total_tokens, 397);
+  const forwardedChat = JSON.parse(one(
+    "SELECT request FROM bodies WHERE id=?",
+    chatResponse.headers.get("x-request-id"),
+  ).request);
+  assert.equal(forwardedChat.input[0].role, "developer");
+  assert.equal(forwardedChat.input[0].content, "Give a short answer.");
   if (process.env.PYTHON_E2E) {
     const result = await exec(
       "uv",

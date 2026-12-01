@@ -43,6 +43,8 @@ node dist/auth.js login | ssh -T your-user@your-server 'cd /opt/codex-proxy && d
 
 ## 3. 调用
 
+OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat/completions`。OCS 的「AI 接口地址」可填写 `https://你的域名/v1`，脚本会追加 `/chat/completions`。此兼容入口支持非流式文本请求，接受 `temperature` 参数并使用渠道模型的默认采样设置。
+
 `/v1/responses` 支持用 GET 发送纯文本请求。查询参数使用 `model` 和 `input`，可选 `instructions` 和 `stream=true`，代理密钥仍通过 `Authorization: Bearer ...` 请求头传入。直接打开无查询参数的地址会显示接口用法。SDK 和包含复杂消息的请求继续使用 POST。
 
 在另一个 PowerShell 窗口输入以下命令。模型从账号实时列表读取，也可手动指定列表中的 ID。
