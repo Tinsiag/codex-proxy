@@ -25,16 +25,39 @@ test("Responses transport, management, quota and retention with a legacy log sch
   const native = globalThis.fetch;
   let calls = 0;
   let finishHeld;
+  const responseTool = {
+    type: "function", name: "get_status", description: "Get the status",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    strict: true,
+  };
+  const webSearch = { type: "web_search", external_web_access: true };
+  const textFormat = {
+    format: { type: "json_schema", name: "status", strict: true, schema: {
+      type: "object", properties: { status: { type: "string" } },
+      required: ["status"], additionalProperties: false,
+    } },
+  };
   globalThis.fetch = async (url, opts) => {
     if (!String(url).startsWith("https://api.openai.com/v1/responses"))
       return native(url, opts);
     calls++;
     const b = JSON.parse(opts.body),
-      prompt = b.input.at(-1).content;
+      content = b.input.at(-1).content,
+      prompt = Array.isArray(content) ? content[0]?.text : content;
     assert.equal(b.store, false);
     assert.equal(b.stream, true);
     assert.ok(Array.isArray(b.input));
     if (prompt === "reason") assert.deepEqual(b.reasoning, { effort: "low" });
+    if (["Codex JSON", "Codex tools"].includes(prompt)) {
+      assert.equal("client_metadata" in b, false);
+      assert.deepEqual(b.include, ["reasoning.encrypted_content"]);
+      assert.equal(b.prompt_cache_key, "test-thread");
+      assert.equal(b.tool_choice, "auto");
+    }
+    if (prompt === "Codex JSON") {
+      assert.deepEqual(b.text, textFormat);
+      assert.equal("tools" in b, false);
+    }
     if (prompt === "http-limit")
       return Response.json(
         { error: { code: "subscription_sharing_usage_limit_exceeded" } },
@@ -79,6 +102,25 @@ test("Responses transport, management, quota and retention with a legacy log sch
           name: "read_note", input: "summary" },
       ];
     }
+    if (prompt === "Codex tools") {
+      assert.deepEqual(b.tools, [webSearch]);
+      assert.deepEqual(b.input[0], {
+        type: "additional_tools", role: "developer", tools: [responseTool],
+      });
+      response.output = [{
+        type: "function_call", id: "fc_codex", call_id: "call_codex",
+        name: "get_status", arguments: "{}",
+      }];
+    }
+    if (b.input.at(-1).call_id === "call_codex") {
+      assert.deepEqual(b.input.slice(-3), [
+        { type: "reasoning", summary: [], encrypted_content: "test-encrypted-content" },
+        { type: "function_call", call_id: "call_codex",
+          name: "get_status", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_codex",
+          output: [{ type: "input_text", text: "ready" }] },
+      ]);
+    }
     if (b.input.at(-1).type === "custom_tool_call_output") {
       assert.equal(b.tool_choice, "none");
       assert.deepEqual(b.input.slice(-4), [
@@ -99,7 +141,11 @@ test("Responses transport, management, quota and retention with a legacy log sch
     return new Response(
       new ReadableStream({
         async start(c) {
-          c.enqueue(event("response.output_text.delta", { delta: "OK" }));
+          if (prompt === "Codex tools") {
+            c.enqueue(event("response.output_item.done", { item: response.output[0] }));
+          } else {
+            c.enqueue(event("response.output_text.delta", { delta: "OK" }));
+          }
           if (prompt === "hold")
             await new Promise((resolve) => {
               finishHeld = resolve;
@@ -180,6 +226,43 @@ test("Responses transport, management, quota and retention with a legacy log sch
   );
   assert.equal((await iter.next()).value.type, "response.completed");
   await iter.return();
+  const codexFields = {
+    stream: true,
+    store: false,
+    client_metadata: { thread_id: "test-thread", "x-codex-turn-metadata": "{}" },
+    include: ["reasoning.encrypted_content"],
+    prompt_cache_key: "test-thread",
+    tool_choice: "auto",
+  };
+  const codexInput = (content) => [
+    { type: "message", role: "developer", id: "msg_dev",
+      content: [{ type: "input_text", text: "Test conversation" }] },
+    { type: "message", role: "user", id: "msg_user",
+      content: [{ type: "input_text", text: content }] },
+  ];
+  const codexJSON = await request(b, codexInput("Codex JSON"), {
+    ...codexFields, tools: [], parallel_tool_calls: false, text: textFormat,
+  });
+  const jsonEvents = await Array.fromAsync(codexJSON);
+  assert.equal(jsonEvents.at(-1).type, "response.completed");
+  const codexTools = await request(b, codexInput("Codex tools"), {
+    ...codexFields, tools: [responseTool, webSearch], parallel_tool_calls: true,
+  });
+  const toolEvents = await Array.fromAsync(codexTools);
+  assert.equal(toolEvents[0].type, "response.output_item.done");
+  assert.equal(toolEvents[0].item.call_id, "call_codex");
+  assert.equal(toolEvents.at(-1).type, "response.completed");
+  const { id: itemId, ...toolCall } = toolEvents[0].item;
+  const codexFollowUp = await request(b, [
+    ...codexInput("Codex tools"),
+    { type: "reasoning", summary: [], encrypted_content: "test-encrypted-content" },
+    toolCall,
+    { type: "function_call_output", call_id: toolCall.call_id,
+      output: [{ type: "input_text", text: "ready" }] },
+  ], { ...codexFields, tools: [responseTool, webSearch] });
+  const followUpEvents = await Array.fromAsync(codexFollowUp);
+  assert.equal(followUpEvents[0].delta, "OK");
+  assert.equal(followUpEvents.at(-1).type, "response.completed");
   const setConcurrency = (concurrency) =>
     admin("channel", { name: "devin", concurrency }, "PUT");
   assert.equal((await setConcurrency(17)).status, 400);

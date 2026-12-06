@@ -25,6 +25,11 @@ const requestFields = new Set([
   "reasoning",
   "stream",
   "store",
+  "client_metadata",
+  "include",
+  "prompt_cache_key",
+  "text",
+  "tools",
   "tool_choice",
   "parallel_tool_calls",
 ]);
@@ -35,6 +40,16 @@ function prepare(b) {
     fail(400, "需要 JSON 对象");
   for (const key of Object.keys(b))
     if (!requestFields.has(key)) fail(400, "不支持参数 " + key);
+  const { client_metadata, tools, ...body } = b;
+  if (client_metadata !== undefined &&
+      (!client_metadata || typeof client_metadata !== "object" ||
+        Array.isArray(client_metadata) ||
+        Object.values(client_metadata).some((value) => typeof value !== "string")))
+    fail(400, "client_metadata 须为字符串键值对象");
+  if (tools !== undefined &&
+      (!Array.isArray(tools) ||
+        tools.some((tool) => !tool || typeof tool.type !== "string" || !tool.type)))
+    fail(400, "tools 须为有效的工具定义数组");
   if (typeof b.model !== "string" || !b.model.trim() || b.model.length > 200)
     fail(400, "model 无效");
   if (b.store !== undefined && b.store !== false)
@@ -62,11 +77,17 @@ function prepare(b) {
         fail(400, "additional_tools 须包含开发者工具定义");
       continue;
     }
+    if (m?.type === "reasoning") {
+      if (!Array.isArray(m.summary))
+        fail(400, "reasoning 输入项须包含 summary 数组");
+      continue;
+    }
     if (["function_call", "custom_tool_call", "function_call_output",
       "custom_tool_call_output"].includes(m?.type)) {
       if (typeof m.call_id !== "string" || !m.call_id)
         fail(400, "工具调用须包含 call_id");
-      if (m.type.endsWith("_output") ? typeof m.output !== "string" :
+      if (m.type.endsWith("_output") ?
+        typeof m.output !== "string" && !Array.isArray(m.output) :
         typeof m.name !== "string" || !m.name ||
         typeof (m.type === "function_call" ? m.arguments : m.input) !== "string")
         fail(400, "工具调用内容无效");
@@ -93,7 +114,21 @@ function prepare(b) {
     )
       fail(400, "input 消息内容无效");
   }
-  return { ...b, input, stream: true, store: false };
+  // SIWC accepts unnamespaced client tools as a developer input item.
+  const localTools = [], upstreamTools = [];
+  for (const tool of tools ?? []) {
+    const target = ["function", "custom"].includes(tool.type) ? localTools : upstreamTools;
+    target.push(tool);
+  }
+  return {
+    ...body,
+    input: localTools.length
+      ? [{ type: "additional_tools", role: "developer", tools: localTools }, ...input]
+      : input,
+    ...(upstreamTools.length ? { tools: upstreamTools } : {}),
+    stream: true,
+    store: false,
+  };
 }
 function bodyJSON(b) {
   return JSON.stringify(b, (k, v) =>
