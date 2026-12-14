@@ -22,6 +22,7 @@ const requestFields = new Set([
   "model",
   "input",
   "instructions",
+  "max_output_tokens",
   "reasoning",
   "stream",
   "store",
@@ -35,12 +36,20 @@ const requestFields = new Set([
 ]);
 const maxQueued = 32;
 
+// SIWC does not support output token limits. Validate them at the proxy only.
+function validateOutputLimits(limits) {
+  for (const [name, value] of Object.entries(limits))
+    if (value != null && (!Number.isSafeInteger(value) || value < 1))
+      fail(400, name + " 须为正整数或 null");
+}
+
 function prepare(b) {
   if (!b || Array.isArray(b) || typeof b !== "object")
     fail(400, "需要 JSON 对象");
   for (const key of Object.keys(b))
     if (!requestFields.has(key)) fail(400, "不支持参数 " + key);
-  const { client_metadata, tools, ...body } = b;
+  const { client_metadata, max_output_tokens, tools, ...body } = b;
+  validateOutputLimits({ max_output_tokens });
   if (client_metadata !== undefined &&
       (!client_metadata || typeof client_metadata !== "object" ||
         Array.isArray(client_metadata) ||
@@ -595,7 +604,8 @@ export function createApp(
   app.post("/v1/responses", authorize, inference);
   app.post("/v1/chat/completions", authorize, (req, res) => {
     const {
-      model, messages, stream, temperature, tools, tool_choice, parallel_tool_calls, ...unknown
+      model, messages, stream, temperature, tools, tool_choice, parallel_tool_calls,
+      max_output_tokens, max_completion_tokens, max_tokens, ...unknown
     } = req.body || {};
     if (Object.keys(unknown).length)
       fail(400, "不支持参数 " + Object.keys(unknown)[0]);
@@ -604,6 +614,7 @@ export function createApp(
     if (temperature !== undefined &&
         (!Number.isFinite(temperature) || temperature < 0 || temperature > 2))
       fail(400, "temperature 须为 0 到 2 之间的数字");
+    validateOutputLimits({ max_output_tokens, max_completion_tokens, max_tokens });
     // The upstream channel uses the selected model's default sampling settings.
     req.body = {
       model,

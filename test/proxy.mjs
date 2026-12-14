@@ -23,6 +23,7 @@ test("Responses transport, management, quota and retention with a legacy log sch
     withSession: (fn, signal) => fn("test-oauth-secret", signal),
   };
   const native = globalThis.fetch;
+  const limitFields = ["max_output_tokens", "max_completion_tokens", "max_tokens"];
   let calls = 0;
   let finishHeld;
   const responseTool = {
@@ -47,6 +48,8 @@ test("Responses transport, management, quota and retention with a legacy log sch
     assert.equal(b.store, false);
     assert.equal(b.stream, true);
     assert.ok(Array.isArray(b.input));
+    for (const field of limitFields)
+      assert.equal(field in b, false, `SIWC must not receive ${field}`);
     if (prompt === "reason") assert.deepEqual(b.reasoning, { effort: "low" });
     if (["Codex JSON", "Codex tools"].includes(prompt)) {
       assert.equal("client_metadata" in b, false);
@@ -217,6 +220,16 @@ test("Responses transport, management, quota and retention with a legacy log sch
   run("UPDATE logs SET cost=0.01, price='legacy' WHERE id=?", early.id);
   finish(early.id, { status: "failed" });
   assert.equal(one("SELECT used FROM keys WHERE id=1").used, 397);
+  await t.test("Responses accepts output limits for JSON and SSE without forwarding them", async () => {
+    for (const max_output_tokens of [1, null]) {
+      const result = await request(b, "Reply OK", { max_output_tokens });
+      assert.equal(result.output_text, "OK");
+    }
+    const events = await Array.fromAsync(await request(b, "Reply OK", {
+      stream: true, max_output_tokens: 16,
+    }));
+    assert.equal(events.at(-1).type, "response.completed");
+  });
   const stream = await request(b, "stream", { stream: true });
   const iter = stream[Symbol.asyncIterator]();
   assert.equal((await iter.next()).value.delta, "OK");
@@ -360,21 +373,21 @@ test("Responses transport, management, quota and retention with a legacy log sch
   assert.equal((await native(getUrl, { headers })).status, 400);
   assert.equal(calls, beforeGet + 2);
   const chatUrl = base + "/v1/chat/completions";
-  const chatBody = JSON.stringify({
+  const chatBody = {
     model: "test-model",
     temperature: 0.1,
     messages: [
       { role: "system", content: "Give a short answer." },
       { role: "user", content: "OCS compatibility test" },
     ],
-  });
+  };
   const chat = (token, body = chatBody) => native(chatUrl, {
     method: "POST",
     headers: {
       Authorization: "Bearer " + token,
       "Content-Type": "application/json",
     },
-    body,
+    body: JSON.stringify(body),
   });
   assert.equal((await chat("invalid")).status, 401);
   assert.equal((await chat(a)).status, 429);
@@ -391,8 +404,30 @@ test("Responses transport, management, quota and retention with a legacy log sch
   ).request);
   assert.equal(forwardedChat.input[0].role, "developer");
   assert.equal(forwardedChat.input[0].content, "Give a short answer.");
+  await t.test("Chat accepts output limit aliases without forwarding them", async () => {
+    for (const field of limitFields) {
+      const response = await chat(b, { ...chatBody, [field]: 1 });
+      const data = await response.json();
+      assert.equal(response.status, 200, data.error?.message);
+      assert.equal(data.choices[0].message.content, "OK");
+    }
+  });
+  await t.test("Invalid output limits and unknown options are rejected before inference", async () => {
+    const before = calls;
+    for (const value of [0, -1, 1.5, "16", true, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(request(b, "bad", { max_output_tokens: value }),
+        (e) => e.status === 400 && e.message.includes("max_output_tokens"));
+    }
+    for (const field of [...limitFields, "unknown"]) {
+      const response = await chat(b, { ...chatBody, [field]: -1 });
+      assert.equal(response.status, 400);
+      assert.ok((await response.json()).error.message.includes(field));
+    }
+    assert.equal(calls, before);
+  });
   const toolRequest = {
     model: "test-model",
+    max_output_tokens: 16,
     messages: [{ role: "user", content: "Call tools" }],
     tools: [
       { type: "function", function: { name: "get_status" } },
@@ -401,7 +436,7 @@ test("Responses transport, management, quota and retention with a legacy log sch
     tool_choice: "required",
     parallel_tool_calls: true,
   };
-  const toolResponse = await chat(b, JSON.stringify(toolRequest));
+  const toolResponse = await chat(b, toolRequest);
   assert.equal(toolResponse.status, 200);
   const [toolChoice] = (await toolResponse.json()).choices;
   assert.equal(toolChoice.finish_reason, "tool_calls");
@@ -410,7 +445,7 @@ test("Responses transport, management, quota and retention with a legacy log sch
     { id: "call_1", type: "function", function: { name: "get_status", arguments: "{}" } },
     { id: "call_2", type: "custom", custom: { name: "read_note", input: "summary" } },
   ]);
-  const followUp = await chat(b, JSON.stringify({
+  const followUp = await chat(b, {
     ...toolRequest,
     tool_choice: "none",
     messages: [
@@ -419,10 +454,10 @@ test("Responses transport, management, quota and retention with a legacy log sch
       { role: "tool", tool_call_id: "call_1", content: "ready" },
       { role: "tool", tool_call_id: "call_2", content: [{ type: "text", text: "done" }] },
     ],
-  }));
+  });
   assert.equal(followUp.status, 200);
   assert.equal((await followUp.json()).choices[0].message.content, "OK");
-  const invalidTools = await chat(b, JSON.stringify({ ...toolRequest, tools: [{}] }));
+  const invalidTools = await chat(b, { ...toolRequest, tools: [{}] });
   assert.equal(invalidTools.status, 400);
   if (process.env.PYTHON_E2E) {
     const result = await exec(

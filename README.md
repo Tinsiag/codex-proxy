@@ -43,7 +43,11 @@ node dist/auth.js login | ssh -T your-user@your-server 'cd /opt/codex-proxy && d
 
 ## 3. 调用
 
-OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat/completions`。OCS 的「AI 接口地址」可填写 `https://你的域名/v1`，脚本会追加 `/chat/completions`。此兼容入口支持非流式请求及 `function`、`custom` 工具，接受 `temperature` 参数并使用渠道模型的默认采样设置。收到 `finish_reason: "tool_calls"` 后，客户端执行 `message.tool_calls` 中的工具，保留该助手消息，把结果作为带相同 `tool_call_id` 的 `role: "tool"` 消息连同历史发回。
+OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat/completions`。OCS 的「AI 接口地址」可填写 `https://你的域名/v1`，脚本会追加 `/chat/completions`。此兼容入口支持非流式请求及 `function`、`custom` 工具，接受 `temperature` 参数并使用渠道模型的默认采样设置。
+
+模型只返回工具调用时，`message.content` 可以为 `null`。收到 `finish_reason: "tool_calls"` 后，客户端执行 `message.tool_calls` 中的工具，保留该助手消息，把结果作为带相同 `tool_call_id` 的 `role: "tool"` 消息连同历史发回。
+
+`POST /v1/responses` 和 `POST /v1/chat/completions` 都接受 `max_output_tokens`。后者也接受 `max_completion_tokens` 和 `max_tokens`。这些参数可填正整数或 `null`。受 [ChatGPT 套餐接口限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)，代理只校验这些参数，转发前会移除它们。实际输出可能超过指定值，密钥额度按上游返回的实际用量累计。
 
 `/v1/responses` 支持用 GET 发送纯文本请求。查询参数使用 `model` 和 `input`，可选 `instructions` 和 `stream=true`，代理密钥仍通过 `Authorization: Bearer ...` 请求头传入。直接打开无查询参数的地址会显示接口用法。SDK 和包含复杂消息的请求继续使用 POST。
 
@@ -82,7 +86,7 @@ for await (const event of stream) {
 }
 ```
 
-支持 `model`、`input`、`instructions`、`reasoning`、`stream` 和 `store: false`。具体推理级别由所选模型决定。多轮请求在 `input` 中携带历史消息。普通响应从最终事件取完整对象，流式响应使用 SSE。暂未实现工具调用、服务端历史及 Chat Completions。单请求超时 180 秒（含排队），JSON 请求上限 8 MB。
+`POST /v1/responses` 支持 `model`、`input`、`instructions`、`reasoning`、`stream`、`store: false` 和 `tools` 等参数。具体推理级别由所选模型决定。代理不提供服务端会话续接，多轮请求在 `input` 中携带历史消息。普通响应从最终事件取完整对象，流式响应使用 SSE。单请求超时 180 秒（含排队），JSON 请求上限 8 MB。
 
 ## 4. 额度和日志
 
