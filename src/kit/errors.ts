@@ -76,6 +76,9 @@ const REQUEST_FIELDS: Record<string, string> = {
   store: "storage setting",
   stream: "streaming setting",
   tools: "tools",
+  tool_choice: "tool selection",
+  text: "text output format",
+  reasoning: "reasoning settings",
   background: "background setting",
   conversation: "conversation setting",
 };
@@ -106,7 +109,9 @@ function invalidRequest(detail: Record<string, unknown>): string {
   const issues = Array.isArray(detail.detail) ? detail.detail.filter(isObject) : [detail];
   for (const issue of issues) {
     const locations = Array.isArray(issue.loc) ? issue.loc : [issue.param];
-    const field = locations.find((value): value is string => typeof value === "string" && Object.hasOwn(REQUEST_FIELDS, value));
+    const field = locations
+      .map((value) => typeof value === "string" ? value.split(/[.\[]/, 1)[0] : "")
+      .find((value) => Object.hasOwn(REQUEST_FIELDS, value));
     if (field === "input" && issue.type === "list_type") {
       return "ChatGPT requires input as a list of messages. Update the app's request format.";
     }

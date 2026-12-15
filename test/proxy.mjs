@@ -75,6 +75,12 @@ test("Responses transport, management, quota and retention with a legacy log sch
       assert.deepEqual(b.text, textFormat);
       assert.equal("tools" in b, false);
     }
+    if (prompt === "mock-upstream-invalid")
+      return Response.json(
+        { error: { code: null, type: "invalid_request_error",
+          param: "input[0].tools[0].parameters", message: "private input echoed here" } },
+        { status: 400, headers: { "x-request-id": "req_mock_invalid" } },
+      );
     if (prompt === "http-limit")
       return Response.json(
         { error: { code: "subscription_sharing_usage_limit_exceeded" } },
@@ -484,6 +490,26 @@ test("Responses transport, management, quota and retention with a legacy log sch
       assert.ok((await response.json()).error.message.includes(field));
     }
     assert.equal(calls, before);
+  });
+  await t.test("Upstream errors retain safe diagnostics only in admin details", async () => {
+    const response = await chat(b, {
+      ...chatBody, messages: [{ role: "user", content: "mock-upstream-invalid" }],
+    });
+    assert.equal(response.status, 400);
+    const publicError = await response.json();
+    assert.equal(publicError.error.code, "api_error");
+    for (const secret of ["req_mock_invalid", "private input echoed here", "input[0].tools"])
+      assert.ok(!JSON.stringify(publicError).includes(secret));
+    const path = "logs/" + response.headers.get("x-request-id");
+    const record = await (await admin(path)).json();
+    const reply = JSON.parse(record.reply);
+    assert.equal(record.error, "api_error");
+    assert.equal(reply.partial, "");
+    assert.equal(reply.upstream_error.http_status, 400);
+    assert.equal(reply.upstream_error.request_id, "req_mock_invalid");
+    assert.equal(reply.upstream_error.param, "input[0].tools[0].parameters");
+    assert.match(reply.upstream_error.hint, /rejected.*input/i);
+    assert.ok(!record.reply.includes("private input echoed here"));
   });
   const toolRequest = {
     model: "test-model",

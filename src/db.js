@@ -48,7 +48,7 @@ export function finish(id, outcome) {
       "running",
     );
     if (!log) return;
-    const { response, status, error, first, partial } = outcome;
+    const { response, status, error, first, partial, upstreamError } = outcome;
     const usage = response?.usage;
     const valid = [usage?.input_tokens, usage?.output_tokens].every(
       (n) => Number.isSafeInteger(n) && n >= 0,
@@ -78,7 +78,10 @@ export function finish(id, outcome) {
       run("UPDATE keys SET used=used+? WHERE id=?", input + output, log.key_id);
     run(
       "UPDATE bodies SET reply=? WHERE id=?",
-      JSON.stringify(response ?? { partial: partial || "" }),
+      JSON.stringify(response ?? {
+        partial: partial || "",
+        ...(upstreamError ? { upstream_error: upstreamError } : {}),
+      }),
       id,
     );
   });

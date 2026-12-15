@@ -1,6 +1,6 @@
 import express from "express";
 import OpenAI from "openai";
-import { apiError } from "./kit/errors.js";
+import { apiError, ChatGPTError } from "./kit/errors.js";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { resolve } from "node:path";
@@ -571,6 +571,19 @@ export function createApp(
               ? "interrupted"
               : "failed";
         outcome.error = started ? code : e.message;
+        if (started && !abort.signal.aborted && e instanceof ChatGPTError &&
+            (e.status !== undefined || e.responseShape !== undefined)) {
+          // Only keep the kit's sanitized diagnostic fields, never the SDK
+          // error body or the upstream's raw message (which may echo input).
+          outcome.upstreamError = {
+            code,
+            http_status: e.status,
+            request_id: e.requestId,
+            param: e.param,
+            hint: e.message,
+            response_shape: e.responseShape,
+          };
+        }
         finish(id, outcome);
       }
       if (!res.destroyed) {
