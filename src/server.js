@@ -30,6 +30,7 @@ const requestFields = new Set([
   "include",
   "prompt_cache_key",
   "text",
+  "response_format",
   "tools",
   "tool_choice",
   "parallel_tool_calls",
@@ -43,12 +44,38 @@ function validateOutputLimits(limits) {
       fail(400, name + " 须为正整数或 null");
 }
 
+// Chat Completions nests schema options; Responses expects them in text.format.
+function responseFormat(format) {
+  if (!format || typeof format !== "object" || Array.isArray(format))
+    fail(400, "response_format 须为对象");
+  const { type } = format;
+  if (type === "text" || type === "json_object") return { type };
+  if (type !== "json_schema") fail(400, "response_format.type 无效");
+  const descriptor = format.json_schema;
+  if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor))
+    fail(400, "response_format.json_schema 须为对象");
+  const { name, schema, description, strict } = descriptor;
+  if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name) ||
+      !schema || typeof schema !== "object" || Array.isArray(schema) ||
+      (description !== undefined && typeof description !== "string") ||
+      (strict != null && typeof strict !== "boolean"))
+    fail(400, "response_format.json_schema 定义无效");
+  return { type, name, schema, description, strict };
+}
+
 function prepare(b) {
   if (!b || Array.isArray(b) || typeof b !== "object")
     fail(400, "需要 JSON 对象");
   for (const key of Object.keys(b))
     if (!requestFields.has(key)) fail(400, "不支持参数 " + key);
-  const { client_metadata, max_output_tokens, tools, ...body } = b;
+  const { client_metadata, max_output_tokens, tools, response_format, ...body } = b;
+  if (response_format != null) {
+    if (body.text != null && (typeof body.text !== "object" || Array.isArray(body.text)))
+      fail(400, "text 须为对象");
+    if (body.text?.format != null)
+      fail(400, "response_format 和 text.format 不能同时设置");
+    body.text = { ...body.text, format: responseFormat(response_format) };
+  }
   validateOutputLimits({ max_output_tokens });
   if (client_metadata !== undefined &&
       (!client_metadata || typeof client_metadata !== "object" ||
@@ -605,7 +632,7 @@ export function createApp(
   app.post("/v1/chat/completions", authorize, (req, res) => {
     const {
       model, messages, stream, temperature, tools, tool_choice, parallel_tool_calls,
-      max_output_tokens, max_completion_tokens, max_tokens, ...unknown
+      max_output_tokens, max_completion_tokens, max_tokens, response_format, ...unknown
     } = req.body || {};
     if (Object.keys(unknown).length)
       fail(400, "不支持参数 " + Object.keys(unknown)[0]);
@@ -619,6 +646,7 @@ export function createApp(
     req.body = {
       model,
       input: chatInput(messages, tools),
+      ...(response_format !== undefined ? { response_format } : {}),
       tool_choice: chatToolChoice(tool_choice),
       parallel_tool_calls,
     };

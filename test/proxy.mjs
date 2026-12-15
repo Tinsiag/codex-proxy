@@ -38,6 +38,16 @@ test("Responses transport, management, quota and retention with a legacy log sch
       required: ["status"], additionalProperties: false,
     } },
   };
+  const structuredFormats = new Map([
+    ["Return a JSON object", { format: { type: "json_object" } }],
+    ["Return JSON matching the schema", { format: {
+      ...textFormat.format, strict: false, description: "Status result",
+    } }],
+    ["Plain text format", { format: { type: "text" } }],
+    ["Native text settings with legacy JSON format", {
+      verbosity: "low", format: { type: "json_object" },
+    }],
+  ]);
   globalThis.fetch = async (url, opts) => {
     if (!String(url).startsWith("https://api.openai.com/v1/responses"))
       return native(url, opts);
@@ -48,6 +58,10 @@ test("Responses transport, management, quota and retention with a legacy log sch
     assert.equal(b.store, false);
     assert.equal(b.stream, true);
     assert.ok(Array.isArray(b.input));
+    assert.equal("response_format" in b, false);
+    if (structuredFormats.has(prompt))
+      assert.deepEqual(b.text, structuredFormats.get(prompt));
+    if (prompt === "Null format") assert.equal("text" in b, false);
     for (const field of limitFields)
       assert.equal(field in b, false, `SIWC must not receive ${field}`);
     if (prompt === "reason") assert.deepEqual(b.reasoning, { effort: "low" });
@@ -88,6 +102,8 @@ test("Responses transport, management, quota and retention with a legacy log sch
         total_tokens: 397,
       },
     };
+    if (structuredFormats.get(prompt)?.format.type.startsWith("json_"))
+      response.output[0].content[0].text = '{"status":"ok"}';
     if (prompt === "Call tools") {
       assert.equal(b.tool_choice, "required");
       assert.equal(b.parallel_tool_calls, true);
@@ -147,7 +163,10 @@ test("Responses transport, management, quota and retention with a legacy log sch
           if (prompt === "Codex tools") {
             c.enqueue(event("response.output_item.done", { item: response.output[0] }));
           } else {
-            c.enqueue(event("response.output_text.delta", { delta: "OK" }));
+            c.enqueue(event("response.output_text.delta", {
+              delta: structuredFormats.get(prompt)?.format.type.startsWith("json_")
+                ? '{"status":"ok"}' : "OK",
+            }));
           }
           if (prompt === "hold")
             await new Promise((resolve) => {
@@ -411,6 +430,47 @@ test("Responses transport, management, quota and retention with a legacy log sch
       assert.equal(response.status, 200, data.error?.message);
       assert.equal(data.choices[0].message.content, "OK");
     }
+  });
+  await t.test("Chat translates structured output options and returns JSON as a string", async () => {
+    const { type, ...json_schema } = structuredFormats.get(
+      "Return JSON matching the schema",
+    ).format;
+    for (const [content, response_format, expected] of [
+      ["Return a JSON object", { type: "json_object" }, '{"status":"ok"}'],
+      ["Return JSON matching the schema", { type, json_schema }, '{"status":"ok"}'],
+      ["Plain text format", { type: "text" }, "OK"],
+      ["Null format", null, "OK"],
+    ]) {
+      const response = await chat(b, {
+        ...chatBody, messages: [{ role: "user", content }], response_format,
+      });
+      const data = await response.json();
+      assert.equal(response.status, 200, data.error?.message);
+      assert.equal(data.choices[0].message.content, expected);
+    }
+  });
+  await t.test("Responses translates legacy format without losing native text settings", async () => {
+    const result = await request(b, "Native text settings with legacy JSON format", {
+      text: { verbosity: "low" }, response_format: { type: "json_object" },
+    });
+    assert.equal(result.output_text, '{"status":"ok"}');
+    assert.equal((await request(b, "Null format", { response_format: null })).output_text, "OK");
+  });
+  await t.test("Invalid or conflicting formats are rejected before forwarding", async () => {
+    const before = calls;
+    for (const response_format of [
+      "json", [], { type: "unsupported" }, { type: "json_schema" },
+      { type: "json_schema", json_schema: { name: "missing-schema" } },
+      { type: "json_schema", json_schema: { name: "bad", schema: {}, strict: "true" } },
+    ]) {
+      const response = await chat(b, { ...chatBody, response_format });
+      assert.equal(response.status, 400);
+      assert.match((await response.json()).error.message, /response_format/);
+    }
+    await assert.rejects(request(b, "ambiguous", {
+      text: textFormat, response_format: { type: "json_object" },
+    }), (e) => e.status === 400 && e.message.includes("text.format"));
+    assert.equal(calls, before);
   });
   await t.test("Invalid output limits and unknown options are rejected before inference", async () => {
     const before = calls;
