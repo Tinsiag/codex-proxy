@@ -31,6 +31,7 @@ const requestFields = new Set([
   "prompt_cache_key",
   "text",
   "response_format",
+  "temperature",
   "tools",
   "tool_choice",
   "parallel_tool_calls",
@@ -42,6 +43,13 @@ function validateOutputLimits(limits) {
   for (const [name, value] of Object.entries(limits))
     if (value != null && (!Number.isSafeInteger(value) || value < 1))
       fail(400, name + " 须为正整数或 null");
+}
+
+// Both public entry points can accept client defaults, but SIWC uses the
+// channel model's sampling settings and does not accept temperature.
+function validateTemperature(value) {
+  if (value != null && (!Number.isFinite(value) || value < 0 || value > 2))
+    fail(400, "temperature 须为 0 到 2 之间的数字或 null");
 }
 
 // Chat Completions nests schema options; Responses expects them in text.format.
@@ -68,7 +76,7 @@ function prepare(b) {
     fail(400, "需要 JSON 对象");
   for (const key of Object.keys(b))
     if (!requestFields.has(key)) fail(400, "不支持参数 " + key);
-  const { client_metadata, max_output_tokens, tools, response_format, ...body } = b;
+  const { client_metadata, max_output_tokens, tools, response_format, temperature, ...body } = b;
   if (response_format != null) {
     if (body.text != null && (typeof body.text !== "object" || Array.isArray(body.text)))
       fail(400, "text 须为对象");
@@ -77,6 +85,7 @@ function prepare(b) {
     body.text = { ...body.text, format: responseFormat(response_format) };
   }
   validateOutputLimits({ max_output_tokens });
+  validateTemperature(temperature);
   if (client_metadata !== undefined &&
       (!client_metadata || typeof client_metadata !== "object" ||
         Array.isArray(client_metadata) ||
@@ -99,12 +108,17 @@ function prepare(b) {
     (typeof b.reasoning !== "object" || Array.isArray(b.reasoning))
   )
     fail(400, "reasoning 须为对象");
-  const input =
+  const rawInput =
     typeof b.input === "string"
       ? [{ role: "user", content: b.input }]
       : b.input;
-  if (!Array.isArray(input) || !input.length)
+  if (!Array.isArray(rawInput) || !rawInput.length)
     fail(400, "input 须为文本或消息数组");
+  const input = rawInput.map((item) =>
+    item?.role === "system" && (item.type === undefined || item.type === "message")
+      ? { ...item, role: "developer" }
+      : item,
+  );
   if (b.parallel_tool_calls !== undefined && typeof b.parallel_tool_calls !== "boolean")
     fail(400, "parallel_tool_calls 须为布尔值");
   for (const m of input) {
@@ -651,9 +665,7 @@ export function createApp(
       fail(400, "不支持参数 " + Object.keys(unknown)[0]);
     if (stream !== undefined && stream !== false)
       fail(400, "此 Chat Completions 接口仅支持非流式请求");
-    if (temperature !== undefined &&
-        (!Number.isFinite(temperature) || temperature < 0 || temperature > 2))
-      fail(400, "temperature 须为 0 到 2 之间的数字");
+    validateTemperature(temperature);
     validateOutputLimits({ max_output_tokens, max_completion_tokens, max_tokens });
     // The upstream channel uses the selected model's default sampling settings.
     req.body = {

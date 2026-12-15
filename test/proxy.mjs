@@ -59,6 +59,13 @@ test("Responses transport, management, quota and retention with a legacy log sch
     assert.equal(b.stream, true);
     assert.ok(Array.isArray(b.input));
     assert.equal("response_format" in b, false);
+    assert.equal("temperature" in b, false);
+    if (prompt === "Legacy Responses client")
+      assert.deepEqual(b.input.slice(0, -1), [
+        { role: "developer", content: "Follow these instructions." },
+        { type: "message", role: "developer",
+          content: [{ type: "input_text", text: "Keep this constraint." }] },
+      ]);
     if (structuredFormats.has(prompt))
       assert.deepEqual(b.text, structuredFormats.get(prompt));
     if (prompt === "Null format") assert.equal("text" in b, false);
@@ -510,6 +517,22 @@ test("Responses transport, management, quota and retention with a legacy log sch
     assert.equal(reply.upstream_error.param, "input[0].tools[0].parameters");
     assert.match(reply.upstream_error.hint, /rejected.*input/i);
     assert.ok(!record.reply.includes("private input echoed here"));
+  });
+  await t.test("Responses tolerates client sampling defaults and converts system messages", async () => {
+    const result = await request(b, [
+      { role: "system", content: "Follow these instructions." },
+      { type: "message", role: "system",
+        content: [{ type: "input_text", text: "Keep this constraint." }] },
+      { role: "user", content: "Legacy Responses client" },
+    ], { temperature: 0.2 });
+    assert.equal(result.output_text, "OK");
+    assert.equal((await request(b, "Use defaults", { temperature: null })).output_text, "OK");
+    const before = calls;
+    for (const temperature of [-0.01, 2.01, "0.2", false]) {
+      await assert.rejects(request(b, "invalid", { temperature }),
+        (e) => e.status === 400 && e.message.includes("temperature"));
+    }
+    assert.equal(calls, before);
   });
   const toolRequest = {
     model: "test-model",

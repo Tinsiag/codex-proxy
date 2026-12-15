@@ -47,6 +47,8 @@ OCS 等发送 `messages`、读取 `choices` 的客户端可使用 `POST /v1/chat
 
 两个 POST 入口都兼容 Chat Completions 风格的 `response_format`（`text`、`json_object`、`json_schema`），代理会将其转换成 Responses 的 `text.format`，不丢弃 JSON Schema 约束。使用 Responses 原生格式时直接传 `text.format`，不要同时设置两个字段。使用 `json_object` 时，请在消息或指令中明确要求输出 JSON。
 
+两个 POST 入口都接受 `temperature`（0 到 2，或 `null`）；代理校验后不转发，采样仍用渠道模型默认设置。Responses 的 `input` 中带或不带 `type: "message"` 的 `system` 消息会转换成 `developer`，内容和顺序不变。
+
 模型只返回工具调用时，`message.content` 可以为 `null`。收到 `finish_reason: "tool_calls"` 后，客户端执行 `message.tool_calls` 中的工具，保留该助手消息，把结果作为带相同 `tool_call_id` 的 `role: "tool"` 消息连同历史发回。
 
 `POST /v1/responses` 和 `POST /v1/chat/completions` 都接受 `max_output_tokens`。后者也接受 `max_completion_tokens` 和 `max_tokens`。这些参数可填正整数或 `null`。受 [ChatGPT 套餐接口限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)，代理只校验这些参数，转发前会移除它们。实际输出可能超过指定值，密钥额度按上游返回的实际用量累计。
